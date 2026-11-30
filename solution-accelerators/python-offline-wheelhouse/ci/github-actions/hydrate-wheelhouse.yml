@@ -1,31 +1,27 @@
-# TEMPLATE: copy to .github/workflows/ in the repo that owns your dependency set.
-# It is NOT active in this mono-repo (it needs a self-hosted runner that can
-# reach your Nexus and your workspace).
+# TEMPLATE for a pipeline repo: copy to .github/workflows/ in YOUR repo. It is not
+# active in this mono-repo. Assumed layout (see README "Add it to a pipeline"):
 #
-# Build -> test -> publish a content-addressed wheelhouse release from uv.lock,
-# then deploy the bundle pointed at it. Runs on a SELF-HOSTED runner inside your
-# network: GitHub-hosted runners can't reach an on-prem mirror or a workspace
-# behind IP access lists / PrivateLink. Runner needs: python3 >= 3.11 with pip,
-# and Docker for the integration tests.
+#   pyproject.toml, uv.lock, targets.json   your dependencies (repo root)
+#   databricks.yml                          your pipeline bundle, with a release_id variable
+#   tools/offline-wheelhouse/               scripts/ + src/wheelhouse_checks/ copied from this accelerator
 #
-# Assumes this accelerator lives at the repo root; otherwise set ACC_DIR.
-name: hydrate-wheelhouse
+# On every PR: build the release from uv.lock (fails on a stale lock or a package
+# without wheels). On merge to main: publish it to the Volume (a no-op if this lock
+# was already published) and deploy your bundle pinned to it.
+#
+# Runs on a SELF-HOSTED runner inside your network: GitHub-hosted runners can't reach
+# an on-prem mirror or a workspace behind IP access lists / PrivateLink.
+# Runner needs python3 >= 3.11 with pip.
+name: offline-wheelhouse
 
 on:
   push:
-    branches: [main]                      # feature branches never touch shared Volumes
-    paths: &paths
-      - example-project/**                # or wherever PROJECT_DIR points
-      - scripts/**
-      - src/wheelhouse_checks/**
-      - tests/**
-      - .github/workflows/hydrate-wheelhouse.yml
-  pull_request:                           # PRs: build + test only, never publish
-    paths: *paths
-  workflow_dispatch: {}                   # rebuild/re-publish on demand (e.g. Volume restored)
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}                   # re-publish on demand (e.g. Volume restored)
 
 concurrency:
-  group: hydrate-wheelhouse-${{ github.ref }}
+  group: offline-wheelhouse-${{ github.ref }}
   cancel-in-progress: false               # never kill a publish halfway
 
 permissions:
@@ -33,16 +29,14 @@ permissions:
   id-token: write                         # GitHub OIDC -> Databricks service principal (no PAT)
 
 env:
-  ACC_DIR: .
-  PROJECT_DIR: example-project
-  TARGET: py312                           # a target name from $PROJECT_DIR/targets.json
+  TOOLS: tools/offline-wheelhouse
+  PROJECT_DIR: .
+  TARGET: py312                           # a target name from targets.json
+  BUNDLE_TARGET: dev                      # your bundle target for this environment
 
 jobs:
   build:
     runs-on: [self-hosted, linux, x64, mirror-net]
-    defaults:
-      run:
-        working-directory: ${{ env.ACC_DIR }}
     outputs:
       release_id: ${{ steps.rid.outputs.release_id }}
     env:
@@ -55,7 +49,7 @@ jobs:
 
       - name: Release id (content address of uv.lock + target spec)
         id: rid
-        run: echo "release_id=$(python3 scripts/release_id.py "$PROJECT_DIR" "$TARGET")" >> "$GITHUB_OUTPUT"
+        run: echo "release_id=$(python3 "$TOOLS/scripts/release_id.py" "$PROJECT_DIR" "$TARGET")" >> "$GITHUB_OUTPUT"
 
       - name: Install the pinned uv from Nexus
         env:
@@ -67,14 +61,7 @@ jobs:
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
       - name: Build release from uv.lock (fails on a stale lock or a package without wheels)
-        run: bash scripts/build_release.sh "$PROJECT_DIR" out
-
-      - name: Integration tests (offline install, --no-index vs live index, tamper, stray wheel, relocate)
-        env:
-          NETWORK: host                      # the runner itself reaches Nexus
-          AGENCY_CA_FILE: ${{ env.SSL_CERT_FILE }}
-          CI_PASS: ${{ secrets.NEXUS_PASSWORD }}
-        run: bash tests/integration/test_release.sh "out/${{ steps.rid.outputs.release_id }}/$TARGET"
+        run: bash "$TOOLS/scripts/build_release.sh" "$PROJECT_DIR" out
 
       - name: Vulnerability gate on the SBOM
         run: |
@@ -83,16 +70,13 @@ jobs:
           echo "TODO: scan out/${{ steps.rid.outputs.release_id }}/$TARGET/sbom.cdx.json"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with: {name: release, path: "${{ env.ACC_DIR }}/out/", retention-days: 30}
+        with: {name: release, path: out/, retention-days: 30}
 
-  publish:
+  publish-and-deploy:
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
     needs: build
     runs-on: [self-hosted, linux, x64, mirror-net]
-    environment: packages-dev             # GitHub Environment: required reviewers, scoped vars
-    defaults:
-      run:
-        working-directory: ${{ env.ACC_DIR }}
+    environment: dev                      # GitHub Environment: required reviewers, scoped vars
     env:
       DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
       DATABRICKS_AUTH_TYPE: github-oidc
@@ -103,12 +87,9 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
-        with: {name: release, path: "${{ env.ACC_DIR }}/out/"}
+        with: {name: release, path: out/}
       - uses: databricks/setup-cli@e1dad86b08f6ea07707aea128ec4bfa76af8db55 # v1.28.0
       - name: Publish (immutable; requirements.txt last; checked after upload)
-        run: bash scripts/publish.sh "out/$RID/$TARGET" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
-      - name: Deploy bundle pinned to this release and run the runtime matrix
-        run: |
-          databricks bundle deploy -t dev --var release_id="$RID"
-          databricks bundle run   -t dev --var release_id="$RID" runtime_matrix
-          python3 scripts/summarize_run.py dev "$RID"   # fails on any failed or retried attempt
+        run: bash "$TOOLS/scripts/publish.sh" "out/$RID/$TARGET" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
+      - name: Deploy your bundle pinned to this release
+        run: databricks bundle deploy -t "$BUNDLE_TARGET" --var release_id="$RID"
