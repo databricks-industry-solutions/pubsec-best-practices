@@ -116,11 +116,13 @@ Each item is labeled:
 
 ## Databricks-specific surprises
 
-30. **Classic compute couldn't read UC managed storage on one GovCloud workspace**
-    (Verified). Spark got S3 `AccessDenied` on the metastore bucket. The `/Volumes` mount
-    reports the same failure as `FileNotFoundError`, so the library installer says the
-    file "does not exist". Serverless read the same path fine. Check classic access with
-    the `debug_classic_volume` task before relying on Volumes from classic.
+30. **Classic compute may not reach every storage bucket** (Verified on one workspace).
+    Classic clusters got S3 `AccessDenied` on a catalog stored in the metastore's shared
+    root bucket, while a catalog with its own storage location worked, and serverless read
+    both. The `/Volumes` mount reports the denial as `FileNotFoundError`, so the library
+    installer says the file "does not exist". Keep the packages Volume in a catalog with its
+    own storage location, and check classic access with the `debug_classic_volume` task
+    before relying on it.
 31. **Serverless Python tasks treat `sys.exit(0)` as a failure** (Verified). Raise only on
     failure.
 32. **`databricks fs ls <file>`** errors with "not a directory" (Verified, CLI v1.28.0).

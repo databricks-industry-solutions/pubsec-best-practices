@@ -22,9 +22,9 @@ variables:
   classic_node_type:     {default: m6id.large}
   release_dir:
     default: /Volumes/${var.catalog}/${var.schema}/${var.volume}/releases/${var.release_id}/${var.target_name}
-  # Where CLASSIC tasks read the release. Defaults to the Volume. Override when
-  # classic compute can't reach UC managed storage (see docs/results.md):
-  # publish the same release bytes to workspace files and point here.
+  # Where CLASSIC tasks read the release. Defaults to the Volume. Override only if
+  # classic compute can't read the Volume's storage (run debug_classic_volume; see
+  # docs/results.md): publish the same release bytes to workspace files and point here.
   classic_release_dir:
     default: ${var.release_dir}
 
@@ -43,8 +43,9 @@ targets:
     variables:
       volume: packages_prod
 
-  # Example for a workspace where classic compute can't read UC Volumes:
-  # classic tasks install from a workspace-files copy of the same release.
+  # Last resort, for when classic compute can't read the Volume's storage and moving the
+  # Volume to a catalog with its own storage location isn't possible: classic tasks
+  # install from a workspace-files copy of the same release.
   classic_fallback:
     mode: development
     workspace:

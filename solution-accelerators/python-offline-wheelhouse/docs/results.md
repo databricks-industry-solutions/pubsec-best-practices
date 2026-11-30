@@ -51,8 +51,11 @@ both arches for every serverless path on this workspace.
 | Serverless env 4 from the Volume | x86_64 | pass, first attempt |
 | Serverless env 5 from the Volume | x86_64 | pass, first attempt |
 | Serverless notebook `%pip` from the Volume | x86_64 | pass, first attempt |
-| Classic DBR 16.4 LTS, cluster library from the **Volume** | x86_64 | **fails**: S3 AccessDenied on UC managed storage (see finding 2) |
+| Classic DBR 16.4 LTS, cluster library from a Volume in a catalog **with its own storage location** (the workspace's default catalog) | x86_64 | pass, first attempt |
+| Classic DBR 16.4 LTS, cluster library from a Volume in a catalog **without** its own storage location (data in the metastore's root bucket) | x86_64 | **fails**: S3 AccessDenied (see finding 2) |
 | Classic DBR 16.4 LTS, cluster library from **workspace files** (`classic_fallback` target, same release bytes) | x86_64 | pass, first attempt |
+
+Serverless rows used the catalog without its own storage location, so serverless reads it fine.
 
 Only x86_64 was scheduled for serverless on GovCloud during these runs. aarch64 is covered by
 the same wheelhouse but wasn't observed there.
@@ -65,16 +68,23 @@ the same wheelhouse but wasn't observed there.
    `cp312-cp312-manylinux_2_39_aarch64`). The automatic retry landed on x86_64 and passed,
    which hides the problem. Shipping both arches fixed it. `scripts/summarize_run.py` fails a
    run if any first attempt failed.
-2. **Classic compute can't read UC managed storage on the GovCloud workspace.** Re-checked
-   with `debug_classic_volume` in every GovCloud run: Spark gets
-   `java.nio.file.AccessDeniedException` from the metastore's S3 bucket, and the `/Volumes`
-   mount reports the same 403 as `FileNotFoundError`. So the library installer's message
-   ("file does not exist or the user does not have permission") points the wrong way.
-   Serverless reads the same path fine. That points at the classic data plane's network path
-   to the bucket (S3 endpoint policy or bucket policy), not at UC grants or packaging, but it
-   couldn't be confirmed without cloud-account access. The `classic_fallback` bundle target
-   installs the same release from workspace files. Restrict write access to that folder the
-   same way as the Volume.
+2. **On the GovCloud workspace, classic compute couldn't read one storage bucket.** A
+   catalog with no storage location of its own keeps its data in the metastore's root
+   bucket, which on this metastore is shared with other workspaces. Classic clusters got
+   `java.nio.file.AccessDeniedException` from S3 on that bucket every time
+   (`debug_classic_volume`). The same release in a Volume of the workspace's default
+   catalog, which has its own bucket, installed on classic on the first attempt, and every
+   diagnostic check passed. Serverless read both. The Unity Catalog grants were the same in
+   both cases, so this points at the classic network's access to the shared bucket (an S3
+   endpoint policy or bucket policy), not at Unity Catalog or packaging. That couldn't be
+   confirmed without cloud-account access.
+
+   Two traps for anyone debugging this: the `/Volumes` mount reports the 403 as
+   `FileNotFoundError`, so the library installer says the file "does not exist", and listing
+   `/Volumes` still works because it only reads catalog metadata. **Put the packages Volume
+   in a catalog with its own storage location, and run `debug_classic_volume` before relying
+   on it from classic.** The `classic_fallback` target (workspace files) is a last resort;
+   restrict write access to that folder like the Volume.
 3. **Public PyPI was reachable from every compute type** (`public_pypi_reachable: true`) on
    both workspaces. The release never uses it, but "never reaches PyPI" for all users needs
    network-level egress controls.

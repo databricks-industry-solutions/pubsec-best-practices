@@ -68,8 +68,9 @@ flowchart LR
   install paths offline with no extra flags. pip installs whichever wheel matches the
   machine, and that wheel's hash must be in the file.
 - **Not shown:** compute can still reach public PyPI unless egress is blocked (see the
-  production checklist). On one GovCloud workspace, classic clusters couldn't read the
-  Volume and needed a workspace-files copy (see [docs/results.md](docs/results.md)).
+  production checklist). On one GovCloud workspace, classic clusters couldn't read a
+  catalog stored in the metastore's shared root bucket; a catalog with its own storage
+  location worked (see [docs/results.md](docs/results.md)).
 
 ### The build, step by step
 
@@ -182,10 +183,12 @@ That's deliberate: automatic retries hid an aarch64 problem in testing.
       reachable from every compute type tested. Enforce it with serverless network policies
       and classic VPC egress rules, and set the workspace default Python package repository
       to your mirror.
-- [ ] **Classic compute and Volumes:** run the `debug_classic_volume` task first. On one
-      GovCloud workspace, classic compute couldn't read UC managed storage at all (S3
-      AccessDenied). The `classic_fallback` bundle target installs the same release from
-      workspace files instead. See [docs/results.md](docs/results.md).
+- [ ] **Classic compute and Volumes:** put the packages Volume in a catalog with its own
+      storage location, and run the `debug_classic_volume` task before relying on it. On one
+      GovCloud workspace, classic compute got S3 AccessDenied on a catalog stored in the
+      metastore's shared root bucket, while the workspace's own catalog worked. If neither
+      works, the `classic_fallback` bundle target installs the same release from workspace
+      files. See [docs/results.md](docs/results.md).
 - [ ] **Preinstalled packages:** Databricks `%pip` applies immutable constraints for core
       packages. Keep the dependency set minimal or constrain it to the target runtime's
       published package versions.
