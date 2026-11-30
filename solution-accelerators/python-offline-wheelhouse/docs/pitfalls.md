@@ -1,0 +1,118 @@
+# Pitfalls: pinning Python dependencies for air-gapped Databricks
+
+Common designs for "lock with uv, mirror through Nexus, install from a UC Volume"
+look right on paper and fail in practice. Each item below is something this
+accelerator was built to avoid.
+
+Each item is labeled:
+- **Verified**: reproduced or checked while building this accelerator.
+- **Unverified**: believed true but not tested here; confirm for your environment.
+
+## The build doesn't run
+
+1. **`uv pip download` doesn't exist** (Verified, uv 0.13.5). `uv pip` has `compile`,
+   `sync`, `install` and similar subcommands, but no `download`. Use
+   `pip download --require-hashes` against the exported, hash-pinned requirements,
+   running inside a container that matches the target runtime.
+2. **Wrong uv credential variables** (Verified). uv has no `UV_HTTP_AUTH_*`. Name the
+   index and use `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD`, or netrc.
+3. **`uv export` emits the project itself** (Verified). Without `--no-emit-project` you get
+   a `.` line. With hashes on (the default), pip refuses it in hash-checking mode. Without
+   hashes, it installs whatever `.` is in the job's working directory.
+4. **pip refuses a plain-HTTP index** (Verified). The mirror must be served over HTTPS.
+   With a private CA, both pip (certifi) and uv (bundled roots) must be pointed at a CA
+   bundle explicitly.
+5. **Nexus Community Edition ≥ 3.77 returns 403 on every download until its EULA is accepted**
+   (Verified). The index pages load, which hides it.
+6. **GitHub-hosted runners can't reach an on-prem mirror or a workspace behind IP access
+   lists or PrivateLink.** Use a self-hosted runner inside the network. Also, `setup-uv`
+   downloads uv from github.com. This accelerator bootstraps a hash-pinned uv from the
+   mirror instead.
+
+## Installs quietly use an index anyway
+
+7. **`--no-index` on the command line doesn't protect every consumer** (Verified). Job
+   `libraries: [{requirements: …}]` and serverless environment `dependencies` take only a
+   path. Put `--no-index` and `--find-links` *inside* the requirements file. Tested: with a
+   live, authenticated, trusted index configured in the environment, file-level
+   `--no-index` still wins for both pip and uv, and the index is never contacted.
+8. **Listing individual top-level wheels** in an environment's dependencies leaves every
+   transitive dependency to the default index.
+9. **`--editable <project>` or installing the project** resolves its dependencies from an
+   index at runtime.
+10. **Public PyPI was reachable from every compute type tested** (Verified). Packaging
+    controls the blessed install path only. A user's `%pip install foo` still works unless
+    egress is blocked (serverless network policies, classic VPC rules) and the workspace
+    default package repository points at the mirror.
+11. **Model Serving** builds its environment by installing packages when the endpoint is
+    created, so a model logged with only a lock file still needs index access at serve
+    time (Unverified here). Log the wheels as model artifacts or configure a private index
+    for serving.
+
+## Wrong wheels for the runtime
+
+12. **Serverless can run on aarch64 (Graviton)** (Verified). An x86_64-only wheelhouse
+    failed the first run of new jobs with `No matching distribution found` for compiled
+    packages. The automatic retry happened to land on x86_64 and passed, hiding the
+    problem. Ship both arches, and treat a failed first attempt as a failure.
+13. **Hard-coded Python version.** Serverless environments 4 and 5 run Python 3.12. Build
+    one release per Python minor you run.
+14. **A single platform tag** (for example `manylinux2014_x86_64`) misses packages that
+    only publish newer `manylinux_2_28` wheels. Pass the full range up to the runtime's
+    glibc.
+15. **sdist-only packages** need a build backend. At runtime there's no index to fetch
+    one from, so build them into wheels at build time (Verified with `docopt`).
+16. **pip evaluates environment markers against the interpreter it's running on**, not
+    `--python-version`. Build inside a container with the target Python.
+17. **Preinstalled runtime packages win** (Verified). Databricks `%pip` adds
+    `-c …/immutable-package-constraints.txt`, so a pin that conflicts with a core package
+    fails. Keep the dependency set minimal, or constrain resolution to the runtime's
+    published versions.
+
+## The lock isn't the source of truth
+
+18. **CI that runs `uv lock`** can rewrite the committed lock and build from something
+    that isn't in git. Use `uv lock --check` and fail on drift (Verified by
+    `tests/integration/test_stale_lock.sh`).
+19. **Unpinned uv.** Lock output depends on the uv version. Pin it
+    (`tool.uv.required-version`) and install it hash-checked.
+
+## Publishing and promotion
+
+20. **In-place overwrite on the Volume.** A job starting mid-upload sees new pins with old
+    wheels, and there's no rollback. Use immutable, content-addressed directories with the
+    manifest uploaded last, so its presence means the release is complete.
+21. **Stale wheels left in a shared wheelhouse** are a substitution vector, because
+    `--find-links` sees them. Verify the exact file set, not just hashes of expected files.
+22. **Rebuilding per environment breaks "what you tested is what runs"** (Verified: wheels
+    built from sdists weren't byte-identical between builds). Promote by copying bytes.
+23. **Unrestricted triggers.** A push from any branch can overwrite shared Volumes.
+    Publish from `main` only, behind an approval gate, and serialize publishes with a
+    concurrency group.
+
+## Integrity and governance
+
+24. **A Nexus proxy isn't an allowlist.** It fetches anything on PyPI on demand. Curation
+    needs repository firewall policies or a curated hosted repository.
+25. **An unsigned manifest proves nothing.** If the integrity metadata lives next to the
+    files, anyone who can write the Volume can rewrite both. Sign it, and ship the public
+    key with the code (Verified by the forged-manifest tests).
+26. **Long-lived tokens in CI.** Use GitHub OIDC workload identity federation to a
+    Databricks service principal.
+27. **Unpinned CI actions.** Pin third-party actions by full commit SHA.
+28. **No SBOM or vulnerability gate.** `uv export --format cyclonedx1.5` produces one
+    straight from the lock.
+29. **Standard (shared) access mode clusters** require library paths on the metastore
+    artifact allowlist (Unverified here).
+
+## Databricks-specific surprises
+
+30. **Classic compute couldn't read UC managed storage on one GovCloud workspace**
+    (Verified). Spark got S3 `AccessDenied` on the metastore bucket. The `/Volumes` mount
+    reports the same failure as `FileNotFoundError`, so the library installer says the
+    file "does not exist". Serverless read the same path fine. Check classic access with
+    the `debug_classic_volume` task before relying on Volumes from classic.
+31. **Serverless Python tasks treat `sys.exit(0)` as a failure** (Verified). Raise only on
+    failure.
+32. **`databricks fs ls <file>`** errors with "not a directory" (Verified, CLI v1.28.0).
+    List the parent directory instead.

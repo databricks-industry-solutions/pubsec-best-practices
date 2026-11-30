@@ -1,0 +1,112 @@
+# TEMPLATE: copy to .github/workflows/ in the repo that owns your dependency set.
+# It is NOT active in this mono-repo (it needs a self-hosted runner that can
+# reach your Nexus and your workspace).
+#
+# Build -> test -> publish a signed, content-addressed wheelhouse release, then
+# deploy the bundle pointed at it. Runs on a SELF-HOSTED runner inside your
+# network: GitHub-hosted runners can't reach an on-prem mirror or a workspace
+# behind IP access lists / PrivateLink.
+#
+# Assumes this accelerator lives at the repo root; otherwise set ACC_DIR.
+name: hydrate-wheelhouse
+
+on:
+  push:
+    branches: [main]                      # feature branches never touch shared Volumes
+    paths: &paths
+      - example-project/**                # or wherever PROJECT_DIR points
+      - scripts/**
+      - src/wheelhouse_checks/**
+      - tests/**
+      - .github/workflows/hydrate-wheelhouse.yml
+  pull_request:                           # PRs: build + test only, never publish
+    paths: *paths
+  workflow_dispatch: {}                   # rebuild/re-publish on demand (e.g. Volume restored)
+
+concurrency:
+  group: hydrate-wheelhouse-${{ github.ref }}
+  cancel-in-progress: false               # never kill a publish halfway
+
+permissions:
+  contents: read
+  id-token: write                         # GitHub OIDC -> Databricks service principal (no PAT)
+
+env:
+  ACC_DIR: .
+  PROJECT_DIR: example-project
+  TARGET: py312                           # a target name from $PROJECT_DIR/targets.json
+
+jobs:
+  build:
+    runs-on: [self-hosted, linux, x64, mirror-net]
+    defaults:
+      run:
+        working-directory: ${{ env.ACC_DIR }}
+    outputs:
+      release_id: ${{ steps.rid.outputs.release_id }}
+    env:
+      UV_INDEX_NEXUS_USERNAME: ${{ secrets.NEXUS_USER }}
+      UV_INDEX_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+      AGENCY_CA_FILE: /etc/pki/internal/root-ca.pem   # baked into the runner image
+    steps:
+      # Third-party actions pinned by full commit SHA. Re-vet before bumping.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Release id (content address of uv.lock + target spec)
+        id: rid
+        run: echo "release_id=$(python3 scripts/release_id.py "$PROJECT_DIR" "$TARGET")" >> "$GITHUB_OUTPUT"
+
+      - name: Stale-lock gate (CI never re-resolves)
+        run: bash tests/integration/test_stale_lock.sh
+
+      - name: Build signed release in target-matched containers
+        env:
+          # Passed via env, never interpolated into the script. In production,
+          # sign with a KMS/HSM-held key instead (e.g. cosign + KMS).
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+          GIT_SHA: ${{ github.sha }}
+        run: |
+          export SIGNING_KEY_FILE="$RUNNER_TEMP/signing.key"
+          (umask 077; printf '%s' "$RELEASE_SIGNING_KEY" > "$SIGNING_KEY_FILE")
+          trap 'rm -f "$SIGNING_KEY_FILE"' EXIT
+          bash scripts/build_release.sh
+
+      - name: Adversarial tests (offline install, no-index enforcement, tamper, forge, relocate)
+        run: bash tests/integration/test_release.sh "out/${{ steps.rid.outputs.release_id }}/$TARGET"
+
+      - name: Vulnerability gate on the SBOM
+        run: |
+          # Replace with your scanner (Nexus IQ, an internal OSV mirror, ...). Fail on HIGH+.
+          test -s "out/${{ steps.rid.outputs.release_id }}/$TARGET/sbom.cdx.json"
+          echo "TODO: scan out/${{ steps.rid.outputs.release_id }}/$TARGET/sbom.cdx.json"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with: {name: release, path: "${{ env.ACC_DIR }}/out/", retention-days: 30}
+
+  publish:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: [self-hosted, linux, x64, mirror-net]
+    environment: packages-dev             # GitHub Environment: required reviewers, scoped vars
+    defaults:
+      run:
+        working-directory: ${{ env.ACC_DIR }}
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_AUTH_TYPE: github-oidc
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_SP_CLIENT_ID }}
+      BUNDLE_VAR_catalog: ${{ vars.CATALOG }}
+      BUNDLE_VAR_schema: ${{ vars.SCHEMA }}
+      RID: ${{ needs.build.outputs.release_id }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with: {name: release, path: "${{ env.ACC_DIR }}/out/"}
+      - uses: databricks/setup-cli@e1dad86b08f6ea07707aea128ec4bfa76af8db55 # v1.28.0
+      - name: Publish (immutable; manifest.json last; round-trip verified)
+        run: bash scripts/publish.sh "out/$RID/$TARGET" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
+      - name: Deploy bundle pinned to this release and run the runtime matrix
+        run: |
+          databricks bundle deploy -t dev --var release_id="$RID"
+          databricks bundle run   -t dev --var release_id="$RID" runtime_matrix
+          python3 scripts/summarize_run.py dev "$RID"   # fails on any failed or retried attempt

@@ -1,0 +1,30 @@
+# The dependency set being pinned. Replace this directory with your own project
+# (or point PROJECT_DIR at it). The tooling only needs pyproject.toml, uv.lock,
+# targets.json, and optionally import_smoke.py.
+[project]
+name = "example-pinned-deps"
+version = "0.1.0"
+# One release is built per target in targets.json. Keep this range equal to
+# the target Pythons so the lock never resolves for runtimes you don't build.
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "simplejson==3.19.3",   # compiled C extension
+    "networkx==3.4.2",      # pure Python
+    "jsonschema==4.23.0",   # transitive deps include rpds-py (Rust extension)
+    "docopt==0.6.2",        # sdist ONLY on PyPI: exercises the build-a-wheel path
+]
+
+[tool.uv]
+package = false                     # a dependency set, not an installable project
+required-version = "==0.13.5"       # lock output depends on the uv version: pin it
+environments = ["sys_platform == 'linux'"]   # Databricks compute is Linux-only
+
+# The ONLY index. `default = true` REPLACES PyPI instead of adding to it.
+# Credentials come from UV_INDEX_NEXUS_USERNAME / UV_INDEX_NEXUS_PASSWORD.
+# `https://nexus/` is the local stand-in from ../local-nexus/. In production,
+# set this to your mirror, e.g. https://nexus.example.internal/repository/pypi-proxy/simple/
+# and re-run scripts/dev_lock.sh.
+[[tool.uv.index]]
+name = "nexus"
+url = "https://nexus/repository/pypi-proxy/simple/"
+default = true

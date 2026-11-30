@@ -1,0 +1,67 @@
+# Runtime side: install a signed, offline release from a UC Volume on each
+# compute type and verify it. The release path is content-addressed, so you
+# promote by pointing `release_id` (and catalog/schema) at a new location.
+#
+# Workspace/auth come from the standard Databricks CLI environment
+# (DATABRICKS_CONFIG_PROFILE or DATABRICKS_HOST + OAuth). Required variables
+# can be set with --var or BUNDLE_VAR_<name> (see env.example).
+bundle:
+  name: python_offline_wheelhouse
+
+include:
+  - resources/*.yml
+
+variables:
+  catalog:     {description: "Catalog holding the packages Volume"}
+  schema:      {description: "Schema holding the packages Volume"}
+  volume:      {default: packages}
+  release_id:  {description: "Content address printed by scripts/release_id.py (set by CI on deploy)"}
+  target_name: {default: py312}
+  project_dir: {default: example-project, description: "Project whose import_smoke.py is run after install"}
+  classic_spark_version: {default: 16.4.x-scala2.12}
+  classic_node_type:     {default: m6id.large}
+  release_dir:
+    default: /Volumes/${var.catalog}/${var.schema}/${var.volume}/releases/${var.release_id}/${var.target_name}
+  # Where CLASSIC tasks read the release. Defaults to the Volume. Override when
+  # classic compute can't reach UC managed storage (see docs/results.md):
+  # publish the same signed bytes to workspace files and point here.
+  classic_release_dir:
+    default: ${var.release_dir}
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+  # Promotion target: identical YAML, only the Volume differs. Bytes get there
+  # with scripts/promote.sh (copy + verify), never a rebuild. In a real setup,
+  # override catalog/schema (and the workspace) instead.
+  prod:
+    mode: development
+    workspace:
+      root_path: ~/.bundle/${bundle.name}/prod
+    variables:
+      volume: packages_prod
+
+  # Example for a workspace where classic compute can't read UC Volumes:
+  # classic tasks install from a workspace-files copy of the same release.
+  classic_fallback:
+    mode: development
+    workspace:
+      root_path: ~/.bundle/${bundle.name}/classic_fallback
+    variables:
+      classic_release_dir: /Workspace/Users/${workspace.current_user.userName}/offline_wheelhouse_releases/${var.release_id}/${var.target_name}
+
+# Defense in depth: never sync secrets, build output, or local-only tooling.
+# The PUBLIC key is included explicitly so it ships even where it's gitignored;
+# without it every verify step fails closed.
+sync:
+  include:
+    - src/wheelhouse_checks/release-signing.pub.pem
+  exclude:
+    - keys/**
+    - .env*
+    - out/**
+    - local-nexus/**
+    - ci/**
+    - tests/**
