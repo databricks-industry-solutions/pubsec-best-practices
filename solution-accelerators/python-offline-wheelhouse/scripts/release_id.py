@@ -1,7 +1,7 @@
 """Content address for a release: sha256(uv.lock || target spec || builder version).
 
 Same lock + same target -> same path, so a release directory is written once
-and never overwritten. Bump BUILDER_VERSION when hydrate.sh changes in a way
+and never overwritten. Bump BUILDER_VERSION when the build changes in a way
 that changes output bytes.
 """
 
@@ -10,7 +10,7 @@ import json
 import pathlib
 import sys
 
-BUILDER_VERSION = "2"  # 2: multi-arch wheelhouse
+BUILDER_VERSION = "3"  # 3: built from uv.lock (fetch_wheels.py)
 
 
 def release_id(project: pathlib.Path, target_name: str) -> str:

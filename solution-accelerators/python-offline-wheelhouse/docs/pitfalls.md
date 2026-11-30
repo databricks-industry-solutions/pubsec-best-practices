@@ -11,9 +11,9 @@ Each item is labeled:
 ## The build doesn't run
 
 1. **`uv pip download` doesn't exist** (Verified, uv 0.13.5). `uv pip` has `compile`,
-   `sync`, `install` and similar subcommands, but no `download`. Use
-   `pip download --require-hashes` against the exported, hash-pinned requirements,
-   running inside a container that matches the target runtime.
+   `sync`, `install` and similar subcommands, but no `download`. You don't need one:
+   `uv.lock` records every wheel's URL and sha256, so this accelerator downloads exactly
+   those files (`scripts/fetch_wheels.py`).
 2. **Wrong uv credential variables** (Verified). uv has no `UV_HTTP_AUTH_*`. Name the
    index and use `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD`, or netrc.
 3. **`uv export` emits the project itself** (Verified). Without `--no-emit-project` you get
@@ -26,8 +26,8 @@ Each item is labeled:
    (Verified). The index pages load, which hides it.
 6. **GitHub-hosted runners can't reach an on-prem mirror or a workspace behind IP access
    lists or PrivateLink.** Use a self-hosted runner inside the network. Also, `setup-uv`
-   downloads uv from github.com. This accelerator bootstraps a hash-pinned uv from the
-   mirror instead.
+   downloads uv from github.com. The CI template installs the pinned uv version
+   from the mirror instead.
 
 ## Installs quietly use an index anyway
 
@@ -58,12 +58,16 @@ Each item is labeled:
 13. **Hard-coded Python version.** Serverless environments 4 and 5 run Python 3.12. Build
     one release per Python minor you run.
 14. **A single platform tag** (for example `manylinux2014_x86_64`) misses packages that
-    only publish newer `manylinux_2_28` wheels. Pass the full range up to the runtime's
-    glibc.
-15. **sdist-only packages** need a build backend. At runtime there's no index to fetch
-    one from, so build them into wheels at build time (Verified with `docopt`).
-16. **pip evaluates environment markers against the interpreter it's running on**, not
-    `--python-version`. Build inside a container with the target Python.
+    only publish newer `manylinux_2_28` wheels. Select wheels by the full manylinux range
+    up to the runtime's glibc (`max_glibc` in `targets.json`).
+15. **sdist-only packages** need a build backend. At runtime there's no index to fetch one
+    from. This accelerator refuses them at build time and names them (Verified with
+    `docopt`). If you build them yourself, pin and hash-check the build backend too:
+    `pip wheel` with default build isolation fetches setuptools from the index without
+    hash checks.
+16. **`pip download --platform` evaluates environment markers against the interpreter it
+    runs on**, not the target. Building from `uv.lock` avoids this: markers are evaluated
+    for each Linux target explicitly.
 17. **Preinstalled runtime packages win** (Verified). Databricks `%pip` adds
     `-c …/immutable-package-constraints.txt`, so a pin that conflicts with a core package
     fails. Keep the dependency set minimal, or constrain resolution to the runtime's
@@ -80,12 +84,14 @@ Each item is labeled:
 ## Publishing and promotion
 
 20. **In-place overwrite on the Volume.** A job starting mid-upload sees new pins with old
-    wheels, and there's no rollback. Use immutable, content-addressed directories with the
-    manifest uploaded last, so its presence means the release is complete.
+    wheels, and there's no rollback. Use immutable, content-addressed directories, and
+    upload `requirements.txt` (the file jobs reference) last, so its presence means the
+    release is complete.
 21. **Stale wheels left in a shared wheelhouse** are a substitution vector, because
     `--find-links` sees them. Verify the exact file set, not just hashes of expected files.
-22. **Rebuilding per environment breaks "what you tested is what runs"** (Verified: wheels
-    built from sdists weren't byte-identical between builds). Promote by copying bytes.
+22. **Rebuilding per environment breaks "what you tested is what runs."** Wheels built
+    from sdists aren't byte-identical between builds (Verified), and a mirror can change
+    over time. Promote by copying bytes.
 23. **Unrestricted triggers.** A push from any branch can overwrite shared Volumes.
     Publish from `main` only, behind an approval gate, and serialize publishes with a
     concurrency group.
@@ -94,9 +100,12 @@ Each item is labeled:
 
 24. **A Nexus proxy isn't an allowlist.** It fetches anything on PyPI on demand. Curation
     needs repository firewall policies or a curated hosted repository.
-25. **An unsigned manifest proves nothing.** If the integrity metadata lives next to the
-    files, anyone who can write the Volume can rewrite both. Sign it, and ship the public
-    key with the code (Verified by the forged-manifest tests).
+25. **Hashes next to the files don't stop someone who can write the files** (Verified).
+    `requirements.txt` lives on the same Volume as the wheels, so a Volume writer can
+    replace a wheel and its hash together, and the modified code installs. Restrict
+    `WRITE VOLUME` to the CI service principal. Signing doesn't change this as much as it
+    seems: on serverless, environment dependencies install before any task code runs, so
+    a signature check in the task detects tampering only after the install.
 26. **Long-lived tokens in CI.** Use GitHub OIDC workload identity federation to a
     Databricks service principal.
 27. **Unpinned CI actions.** Pin third-party actions by full commit SHA.

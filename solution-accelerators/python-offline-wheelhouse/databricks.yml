@@ -1,4 +1,4 @@
-# Runtime side: install a signed, offline release from a UC Volume on each
+# Runtime side: install an offline release from a UC Volume on each
 # compute type and verify it. The release path is content-addressed, so you
 # promote by pointing `release_id` (and catalog/schema) at a new location.
 #
@@ -24,7 +24,7 @@ variables:
     default: /Volumes/${var.catalog}/${var.schema}/${var.volume}/releases/${var.release_id}/${var.target_name}
   # Where CLASSIC tasks read the release. Defaults to the Volume. Override when
   # classic compute can't reach UC managed storage (see docs/results.md):
-  # publish the same signed bytes to workspace files and point here.
+  # publish the same release bytes to workspace files and point here.
   classic_release_dir:
     default: ${var.release_dir}
 
@@ -52,14 +52,9 @@ targets:
     variables:
       classic_release_dir: /Workspace/Users/${workspace.current_user.userName}/offline_wheelhouse_releases/${var.release_id}/${var.target_name}
 
-# Defense in depth: never sync secrets, build output, or local-only tooling.
-# The PUBLIC key is included explicitly so it ships even where it's gitignored;
-# without it every verify step fails closed.
+# Defense in depth: never sync credentials, build output, or local-only tooling.
 sync:
-  include:
-    - src/wheelhouse_checks/release-signing.pub.pem
   exclude:
-    - keys/**
     - .env*
     - out/**
     - local-nexus/**

@@ -4,7 +4,7 @@
 [project]
 name = "python-offline-wheelhouse"
 version = "0.1.0"
-description = "Offline, signed, multi-arch Python wheelhouse in UC Volumes for air-gapped Databricks"
+description = "Offline, multi-arch Python wheelhouse in UC Volumes for air-gapped Databricks, built from uv.lock"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = []
@@ -12,7 +12,7 @@ dependencies = []
 [project.optional-dependencies]
 dev = [
     "pytest>=8.0",
-    "cryptography>=42.0",   # ed25519 keys for test releases (DBR/serverless ship it too)
+    "packaging>=23.0",   # marker evaluation in fetch_wheels/verify_env (pip vendors it elsewhere)
 ]
 
 [tool.uv]

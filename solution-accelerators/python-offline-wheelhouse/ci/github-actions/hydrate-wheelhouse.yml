@@ -2,10 +2,11 @@
 # It is NOT active in this mono-repo (it needs a self-hosted runner that can
 # reach your Nexus and your workspace).
 #
-# Build -> test -> publish a signed, content-addressed wheelhouse release, then
-# deploy the bundle pointed at it. Runs on a SELF-HOSTED runner inside your
+# Build -> test -> publish a content-addressed wheelhouse release from uv.lock,
+# then deploy the bundle pointed at it. Runs on a SELF-HOSTED runner inside your
 # network: GitHub-hosted runners can't reach an on-prem mirror or a workspace
-# behind IP access lists / PrivateLink.
+# behind IP access lists / PrivateLink. Runner needs: python3 >= 3.11 with pip,
+# and Docker for the integration tests.
 #
 # Assumes this accelerator lives at the repo root; otherwise set ACC_DIR.
 name: hydrate-wheelhouse
@@ -47,7 +48,7 @@ jobs:
     env:
       UV_INDEX_NEXUS_USERNAME: ${{ secrets.NEXUS_USER }}
       UV_INDEX_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
-      AGENCY_CA_FILE: /etc/pki/internal/root-ca.pem   # baked into the runner image
+      SSL_CERT_FILE: /etc/pki/internal/ca-bundle.pem   # public roots + your internal CA, baked into the runner
     steps:
       # Third-party actions pinned by full commit SHA. Re-vet before bumping.
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
@@ -56,22 +57,23 @@ jobs:
         id: rid
         run: echo "release_id=$(python3 scripts/release_id.py "$PROJECT_DIR" "$TARGET")" >> "$GITHUB_OUTPUT"
 
-      - name: Stale-lock gate (CI never re-resolves)
-        run: bash tests/integration/test_stale_lock.sh
-
-      - name: Build signed release in target-matched containers
+      - name: Install the pinned uv from Nexus
         env:
-          # Passed via env, never interpolated into the script. In production,
-          # sign with a KMS/HSM-held key instead (e.g. cosign + KMS).
-          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
-          GIT_SHA: ${{ github.sha }}
+          PIP_INDEX_URL: ${{ vars.NEXUS_SIMPLE_URL }}       # e.g. https://nexus.example.internal/repository/pypi-proxy/simple/
+          PIP_CERT: ${{ env.SSL_CERT_FILE }}
         run: |
-          export SIGNING_KEY_FILE="$RUNNER_TEMP/signing.key"
-          (umask 077; printf '%s' "$RELEASE_SIGNING_KEY" > "$SIGNING_KEY_FILE")
-          trap 'rm -f "$SIGNING_KEY_FILE"' EXIT
-          bash scripts/build_release.sh
+          v=$(python3 -c 'import re,sys;print(re.search(r"required-version\s*=\s*\"==([^\"]+)\"",open(sys.argv[1]).read()).group(1))' "$PROJECT_DIR/pyproject.toml")
+          python3 -m pip install --user "uv==$v"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
 
-      - name: Adversarial tests (offline install, no-index enforcement, tamper, forge, relocate)
+      - name: Build release from uv.lock (fails on a stale lock or a package without wheels)
+        run: bash scripts/build_release.sh "$PROJECT_DIR" out
+
+      - name: Integration tests (offline install, --no-index vs live index, tamper, stray wheel, relocate)
+        env:
+          NETWORK: host                      # the runner itself reaches Nexus
+          AGENCY_CA_FILE: ${{ env.SSL_CERT_FILE }}
+          CI_PASS: ${{ secrets.NEXUS_PASSWORD }}
         run: bash tests/integration/test_release.sh "out/${{ steps.rid.outputs.release_id }}/$TARGET"
 
       - name: Vulnerability gate on the SBOM
@@ -103,7 +105,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with: {name: release, path: "${{ env.ACC_DIR }}/out/"}
       - uses: databricks/setup-cli@e1dad86b08f6ea07707aea128ec4bfa76af8db55 # v1.28.0
-      - name: Publish (immutable; manifest.json last; round-trip verified)
+      - name: Publish (immutable; requirements.txt last; checked after upload)
         run: bash scripts/publish.sh "out/$RID/$TARGET" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
       - name: Deploy bundle pinned to this release and run the runtime matrix
         run: |

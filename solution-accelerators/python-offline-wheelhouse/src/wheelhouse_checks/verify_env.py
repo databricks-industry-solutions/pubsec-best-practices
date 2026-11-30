@@ -1,10 +1,10 @@
 """Runtime check, run as a Databricks task AFTER libraries are installed.
 
 Proves, for this compute type:
-  1. the release on the Volume is authentic (signature from a key shipped with
-     the code, not the Volume) and complete;
-  2. every locked package is installed at exactly the locked version (catches
-     a preinstalled DBR version silently winning, or a partial install);
+  1. the release on the Volume is complete and consistent (see verify_release);
+  2. every pinned package that applies to this machine is installed at exactly
+     the pinned version (catches a preinstalled runtime version silently
+     winning, or a partial install);
   3. compiled wheels actually load on this runtime;
   4. reports whether public PyPI is reachable from this compute: an
      informational check on whether egress controls are enforced.
@@ -32,9 +32,7 @@ def egress_open(host: str) -> bool:
 def main(argv=None) -> dict:
     ap = argparse.ArgumentParser()
     ap.add_argument("--release-dir", required=True)
-    ap.add_argument(
-        "--checks-dir", required=True, help="dir holding verify_release.py and the public key"
-    )
+    ap.add_argument("--checks-dir", required=True, help="dir holding verify_release.py")
     ap.add_argument(
         "--smoke-test", help="project import_smoke.py to run after verification (optional)"
     )
@@ -50,18 +48,21 @@ def main(argv=None) -> dict:
         "failures": [],
     }
     try:
-        res["release"] = verify_release.verify(
-            a.release_dir, f"{a.checks_dir}/release-signing.pub.pem"
-        )
+        res["release"] = verify_release.verify(a.release_dir)
     except SystemExit as e:
         res["failures"].append(f"release: {e}")
 
-    manifest = json.load(open(f"{a.release_dir}/manifest.json"))
-    expected = {}
-    for f in manifest["files"]:
-        if f.endswith(".whl"):
-            n, v = f.split("/")[-1].split("-")[:2]
-            expected[n.replace("_", "-").lower()] = v
+    try:
+        from packaging.markers import Marker
+    except ImportError:
+        from pip._vendor.packaging.markers import Marker
+    with open(f"{a.release_dir}/requirements.txt") as f:
+        pinned = verify_release.parse_requirements(f.read())
+    expected = {
+        name: r["version"]
+        for name, r in pinned.items()
+        if r["marker"] is None or Marker(r["marker"]).evaluate()
+    }
     installed = {}
     for name, want in sorted(expected.items()):
         try:

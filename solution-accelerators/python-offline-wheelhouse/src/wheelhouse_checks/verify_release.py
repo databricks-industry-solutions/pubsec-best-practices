@@ -1,120 +1,91 @@
-"""Verify a release directory before trusting it.
+"""Check that a release directory is complete and internally consistent.
 
-1. manifest.sig is a valid ed25519 signature over manifest.json, made by the
-   key whose PUBLIC half ships with the code (git / bundle), not with the
-   Volume. Write access to the Volume alone can't forge a release.
-2. The directory holds exactly the files in the manifest: none missing, none
-   extra (a stray wheel in --find-links is a substitution vector).
-3. Every file's sha256 matches.
-4. requirements.txt pins exactly the wheels present.
+  1. requirements.txt starts with --no-index and --find-links wheelhouse.
+  2. Every wheel in wheelhouse/ is pinned: its name and version match a
+     requirement, and its sha256 is one of that requirement's hashes.
+  3. Every requirement has at least one wheel.
+  4. Nothing else is in the directory (a stray wheel in --find-links is a
+     substitution risk even when unpinned).
 
-Stdlib only, plus `cryptography` if present (it ships with every DBR /
-serverless env); `--openssl` uses the openssl CLI instead.
-Exit code 0 = verified. Usable as a library: verify(path, pubkey) -> dict.
+This catches corruption, partial uploads, a mixed-up promotion and stray files.
+It is NOT authentication: someone who can write the Volume can replace a wheel
+and its hash together. Restrict WRITE VOLUME to the CI service principal.
+
+Stdlib only. Exit code 0 = consistent. Usable as a library: verify(path) -> dict.
 """
 
 import argparse
 import hashlib
 import json
 import pathlib
-import subprocess
+import re
+
+ALLOWED = {"requirements.txt", "sbom.cdx.json"}
+HEADER = ["--no-index", "--find-links wheelhouse"]
 
 
-def _verify_sig(manifest: bytes, sig: bytes, pubkey_pem: bytes, use_openssl: bool) -> None:
-    if not use_openssl:
-        try:
-            from cryptography.hazmat.primitives.serialization import load_pem_public_key
-        except ImportError:
-            use_openssl = True
-    if use_openssl:
-        import tempfile
+def _norm(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name).lower()
 
-        with tempfile.TemporaryDirectory() as d:
-            p = pathlib.Path(d)
-            (p / "m").write_bytes(manifest)
-            (p / "s").write_bytes(sig)
-            (p / "k").write_bytes(pubkey_pem)
-            r = subprocess.run(
-                [
-                    "openssl",
-                    "pkeyutl",
-                    "-verify",
-                    "-pubin",
-                    "-inkey",
-                    p / "k",
-                    "-rawin",
-                    "-in",
-                    p / "m",
-                    "-sigfile",
-                    p / "s",
-                ],
-                capture_output=True,
-                text=True,
+
+def parse_requirements(text: str) -> dict:
+    """{name: {"version": v, "hashes": {...}, "marker": str|None}} from uv-export style text."""
+    reqs, cur = {}, None
+    for raw in text.splitlines():
+        line = raw.strip().rstrip("\\").strip()
+        if not line or line.startswith("#") or line in HEADER:
+            continue
+        if m := re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)\s*(?:;\s*(.+))?$", line):
+            cur = reqs.setdefault(
+                _norm(m.group(1)), {"version": m.group(2), "hashes": set(), "marker": m.group(3)}
             )
-            if r.returncode != 0:
-                raise ValueError(f"bad signature: {r.stdout.strip()} {r.stderr.strip()}")
-        return
-    try:
-        key = load_pem_public_key(pubkey_pem)
-    except TypeError:  # cryptography < 3.1 requires an explicit backend
-        from cryptography.hazmat.backends import default_backend
-
-        key = load_pem_public_key(pubkey_pem, default_backend())
-    key.verify(sig, manifest)  # raises InvalidSignature
+        if cur is not None:
+            cur["hashes"].update(re.findall(r"--hash=sha256:([0-9a-f]{64})", line))
+    return reqs
 
 
-def verify(release_dir, pubkey, use_openssl=False) -> dict:
+def verify(release_dir) -> dict:
     d = pathlib.Path(release_dir)
-    manifest_bytes = (d / "manifest.json").read_bytes()
-    try:
-        _verify_sig(
-            manifest_bytes,
-            (d / "manifest.sig").read_bytes(),
-            pathlib.Path(pubkey).read_bytes(),
-            use_openssl,
-        )
-    except Exception as e:  # noqa: BLE001
-        raise SystemExit(f"FAIL signature: {type(e).__name__}: {e}") from e
-    m = json.loads(manifest_bytes)
+    req_file = d / "requirements.txt"
+    if not req_file.is_file():
+        raise SystemExit("FAIL incomplete: requirements.txt missing (release not fully published)")
+    text = req_file.read_text()
+    if text.splitlines()[:2] != HEADER:
+        raise SystemExit(f"FAIL header: requirements.txt must start with {HEADER}")
 
-    actual = {str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()} - {
-        "manifest.json",
-        "manifest.sig",
-    }
-    expected = set(m["files"])
-    if actual != expected:
-        raise SystemExit(
-            f"FAIL file set: missing={sorted(expected - actual)} extra={sorted(actual - expected)}"
-        )
-    for rel, meta in m["files"].items():
-        if hashlib.sha256((d / rel).read_bytes()).hexdigest() != meta["sha256"]:
-            raise SystemExit(f"FAIL hash: {rel}")
+    files = {str(p.relative_to(d)) for p in d.rglob("*") if p.is_file()}
+    extra = sorted(
+        f
+        for f in files
+        if f not in ALLOWED
+        and not (f.startswith("wheelhouse/") and f.endswith(".whl") and f.count("/") == 1)
+    )
+    if extra:
+        raise SystemExit(f"FAIL unexpected files: {extra}")
 
-    pinned = {
-        line.split("==")[0]
-        for line in (d / "requirements.txt").read_text().splitlines()
-        if line and not line.startswith(("#", "-"))
-    }
-    shipped = {
-        f.split("/")[-1].split("-")[0].replace("_", "-").lower()
-        for f in expected
-        if f.endswith(".whl")
-    }
-    if pinned != shipped:
-        raise SystemExit(f"FAIL requirements/wheelhouse mismatch: {pinned ^ shipped}")
+    reqs = parse_requirements(text)
+    covered = set()
+    for whl in sorted((d / "wheelhouse").glob("*.whl")):
+        name, version = whl.name.split("-")[:2]
+        req = reqs.get(_norm(name))
+        if req is None or req["version"] != version:
+            raise SystemExit(f"FAIL unpinned wheel: wheelhouse/{whl.name}")
+        if hashlib.sha256(whl.read_bytes()).hexdigest() not in req["hashes"]:
+            raise SystemExit(f"FAIL hash: wheelhouse/{whl.name} is not one of the pinned hashes")
+        covered.add(_norm(name))
+    missing = sorted(set(reqs) - covered)
+    if missing:
+        raise SystemExit(f"FAIL missing wheels for: {missing}")
     return {
-        "verified": True,
-        "release_id": m["release_id"],
-        "target": m["target"]["name"],
-        "git_sha": m["provenance"]["git_sha"],
-        "wheels": len(shipped),
+        "ok": True,
+        "release_id": d.parent.name,
+        "target": d.name,
+        "packages": len(reqs),
+        "wheels": len(list((d / "wheelhouse").glob("*.whl"))),
     }
 
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("release_dir")
-    ap.add_argument("--pubkey", required=True)
-    ap.add_argument("--openssl", action="store_true")
-    a = ap.parse_args()
-    print(json.dumps(verify(a.release_dir, a.pubkey, a.openssl)))
+    print(json.dumps(verify(ap.parse_args().release_dir)))

@@ -1,73 +1,78 @@
-"""Build real, signed release directories in tmp_path, exactly the way
-scripts/hydrate.sh lays them out, so tests can attack them. No Docker/Nexus."""
+"""Build real release directories in tmp_path with the real build code
+(fetch_wheels.build), from a fake uv.lock whose wheel URLs are file:// paths.
+No Docker, Nexus or network needed."""
 
+import hashlib
 import json
 import pathlib
-import subprocess
-import sys
 
+import fetch_wheels
 import pytest
-from cryptography.hazmat.primitives import serialization
-from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-SCRIPTS = ROOT / "scripts"
 EXAMPLE = ROOT / "example-project"
 
-WHEELS = [
-    "attrs-26.1.0-py3-none-any.whl",
-    "rpds_py-2026.9.1-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
-    "rpds_py-2026.9.1-cp312-cp312-manylinux_2_17_aarch64.manylinux2014_aarch64.whl",
-    "simplejson-3.19.3-cp312-cp312-manylinux_2_17_x86_64.manylinux2014_x86_64.whl",
+X86 = "manylinux_2_17_x86_64.manylinux2014_x86_64"
+ARM = "manylinux_2_17_aarch64.manylinux2014_aarch64"
+
+# name, version, export marker, wheel filenames available in the "mirror"
+PACKAGES = [
+    ("attrs", "26.1.0", "sys_platform == 'linux'", ["attrs-26.1.0-py3-none-any.whl"]),
+    (
+        "rpds-py",
+        "2026.9.1",
+        None,
+        [
+            f"rpds_py-2026.9.1-cp312-cp312-{X86}.whl",
+            f"rpds_py-2026.9.1-cp312-cp312-{ARM}.whl",
+            "rpds_py-2026.9.1-cp311-cp311-manylinux_2_17_x86_64.whl",  # wrong Python
+            "rpds_py-2026.9.1-cp312-cp312-win_amd64.whl",  # wrong OS
+            "rpds_py-2026.9.1-cp312-cp312-musllinux_1_2_x86_64.whl",  # wrong libc
+        ],
+    ),
+    # Only needed on x86_64, and only ships an x86_64 wheel: must be accepted.
+    ("x86only", "1.0", "platform_machine == 'x86_64'", [f"x86only-1.0-cp312-cp312-{X86}.whl"]),
+    # macOS-only dependency (a lock that also targets Macs): not part of a Linux release.
+    ("appnope", "0.1.4", "sys_platform == 'darwin'", ["appnope-0.1.4-py2.py3-none-any.whl"]),
 ]
 
 
-def run(*args, **kw):
-    return subprocess.run([sys.executable, *map(str, args)], capture_output=True, text=True, **kw)
-
-
-def sign(release: pathlib.Path, key: Ed25519PrivateKey) -> None:
-    (release / "manifest.sig").write_bytes(key.sign((release / "manifest.json").read_bytes()))
-
-
-@pytest.fixture
-def keypair(tmp_path):
-    key = Ed25519PrivateKey.generate()
-    pub = tmp_path / "pub.pem"
-    pub.write_bytes(
-        key.public_key().public_bytes(
-            serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo
+def make_mirror(tmp_path, packages=PACKAGES):
+    """Write wheel files + a uv.lock pointing at them + matching `uv export` text."""
+    mirror = tmp_path / "mirror"
+    mirror.mkdir()
+    lock = ['version = 1\nrequires-python = ">=3.12, <3.13"\n']
+    export = []
+    for name, version, marker, wheels in packages:
+        entries = []
+        for w in wheels:
+            data = f"{w}-bytes".encode()
+            (mirror / w).write_bytes(data)
+            h = hashlib.sha256(data).hexdigest()
+            entries.append((w, h))
+        lock.append(
+            f'[[package]]\nname = "{name}"\nversion = "{version}"\n'
+            'source = { registry = "https://nexus/repository/pypi-proxy/simple/" }\n'
+            "wheels = [\n"
+            + "".join(
+                f'  {{ url = "file://{mirror / w}", hash = "sha256:{h}", size = 1 }},\n'
+                for w, h in entries
+            )
+            + "]\n"
         )
-    )
-    return key, pub
+        head = f"{name}=={version}" + (f" ; {marker}" if marker else "") + " \\"
+        hashes = [f"    --hash=sha256:{h}" for _, h in entries] + [
+            "    --hash=sha256:" + "0" * 64
+        ]  # + an sdist
+        export.append("\n".join([head] + [x + " \\" for x in hashes[:-1]] + [hashes[-1]]))
+    (tmp_path / "uv.lock").write_text("\n".join(lock))
+    return tmp_path / "uv.lock", "\n".join(export) + "\n"
 
 
 @pytest.fixture
-def release(tmp_path, keypair):
-    """A complete signed release: wheelhouse, requirements.txt, sbom, manifest, sig."""
-    key, _ = keypair
-    rel = tmp_path / "rel" / "0123456789abcdef" / "py312"
-    (rel / "wheelhouse").mkdir(parents=True)
-    for i, name in enumerate(WHEELS):
-        (rel / "wheelhouse" / name).write_bytes(f"wheel-{i}-{name}".encode())
-    reqs = run(SCRIPTS / "make_runtime_reqs.py", rel, "0123456789abcdef", "py312", check=True)
-    (rel / "requirements.txt").write_text(reqs.stdout)
-    (rel / "sbom.cdx.json").write_text("{}")
-    run(
-        SCRIPTS / "write_manifest.py",
-        rel,
-        "0123456789abcdef",
-        EXAMPLE / "targets.json",
-        "py312",
-        EXAMPLE / "pyproject.toml",
-        EXAMPLE / "uv.lock",
-        check=True,
-    )
-    sign(rel, key)
+def release(tmp_path):
+    lock, export = make_mirror(tmp_path)
+    rel = tmp_path / "releases" / "0123456789abcdef" / "py312"
+    fetch_wheels.build(lock, export, rel, minor=12, arches=["x86_64", "aarch64"], max_glibc=39)
+    (rel / "sbom.cdx.json").write_text(json.dumps({"bomFormat": "CycloneDX"}))
     return rel
-
-
-def rewrite_manifest(release: pathlib.Path, mutate) -> None:
-    m = json.loads((release / "manifest.json").read_text())
-    mutate(m)
-    (release / "manifest.json").write_text(json.dumps(m, indent=2, sort_keys=True) + "\n")

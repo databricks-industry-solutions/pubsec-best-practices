@@ -1,6 +1,7 @@
 # The dependency set being pinned. Replace this directory with your own project
 # (or point PROJECT_DIR at it). The tooling only needs pyproject.toml, uv.lock,
-# targets.json, and optionally import_smoke.py.
+# targets.json, and optionally import_smoke.py. Every package must ship wheels
+# for each target in targets.json; the build names any that don't.
 [project]
 name = "example-pinned-deps"
 version = "0.1.0"
@@ -11,7 +12,6 @@ dependencies = [
     "simplejson==3.19.3",   # compiled C extension
     "networkx==3.4.2",      # pure Python
     "jsonschema==4.23.0",   # transitive deps include rpds-py (Rust extension)
-    "docopt==0.6.2",        # sdist ONLY on PyPI: exercises the build-a-wheel path
 ]
 
 [tool.uv]
@@ -23,7 +23,7 @@ environments = ["sys_platform == 'linux'"]   # Databricks compute is Linux-only
 # Credentials come from UV_INDEX_NEXUS_USERNAME / UV_INDEX_NEXUS_PASSWORD.
 # `https://nexus/` is the local stand-in from ../local-nexus/. In production,
 # set this to your mirror, e.g. https://nexus.example.internal/repository/pypi-proxy/simple/
-# and re-run scripts/dev_lock.sh.
+# and re-run `uv lock`.
 [[tool.uv.index]]
 name = "nexus"
 url = "https://nexus/repository/pypi-proxy/simple/"

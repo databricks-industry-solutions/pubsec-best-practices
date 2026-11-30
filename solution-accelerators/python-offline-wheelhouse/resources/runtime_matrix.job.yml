@@ -1,4 +1,4 @@
-# Install the SAME signed release on every compute type and verify it.
+# Install the SAME release on every compute type and verify it.
 # requirements.txt carries --no-index + --find-links itself, so no task can
 # reach a package index, whatever the workspace or cluster index settings are.
 resources:

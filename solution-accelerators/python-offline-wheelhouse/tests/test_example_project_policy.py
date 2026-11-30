@@ -3,6 +3,8 @@
 import json
 import tomllib
 
+import fetch_wheels
+
 from tests.conftest import EXAMPLE
 
 
@@ -29,3 +31,19 @@ def test_every_target_builds_both_arches():
     # Serverless can schedule onto aarch64; an x86_64-only wheelhouse fails there.
     for t in json.loads((EXAMPLE / "targets.json").read_text())["targets"]:
         assert {"x86_64", "aarch64"} <= set(t["arches"]), t["name"]
+
+
+def test_every_locked_package_has_wheels_for_every_target():
+    # The build refuses packages without wheels; catch that here, offline, first.
+    lock = tomllib.loads((EXAMPLE / "uv.lock").read_text())
+    for t in json.loads((EXAMPLE / "targets.json").read_text())["targets"]:
+        minor, glibc = int(t["python"].split(".")[1]), int(t["max_glibc"].split("_")[1])
+        for p in lock["package"]:
+            if "registry" not in p["source"]:
+                continue
+            files = [w["url"].rsplit("/", 1)[1] for w in p.get("wheels", [])]
+            for arch in t["arches"]:
+                assert any(fetch_wheels.compatible(f, minor, arch, glibc) for f in files), (
+                    p["name"],
+                    arch,
+                )
