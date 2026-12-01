@@ -4,6 +4,7 @@
 # the command line: --no-index / --find-links / hashes are inside the file.
 dbutils.widgets.text("release_dir", "")
 dbutils.widgets.text("checks_dir", "")
+dbutils.widgets.text("kit", "")
 dbutils.widgets.text("smoke_test", "")
 release_dir = dbutils.widgets.get("release_dir")
 assert release_dir, "release_dir widget is required"
@@ -37,6 +38,7 @@ import sys
 
 release_dir = dbutils.widgets.get("release_dir")  # python state was reset by the restart
 checks_dir = dbutils.widgets.get("checks_dir")
+kit = dbutils.widgets.get("kit")
 smoke_test = dbutils.widgets.get("smoke_test")
 sys.path.insert(0, checks_dir)
 import verify_env
@@ -44,8 +46,8 @@ import verify_env
 args = [
     "--release-dir",
     release_dir,
-    "--checks-dir",
-    checks_dir,
+    "--kit",
+    kit,
     "--label",
     "serverless-notebook-%pip",
 ]

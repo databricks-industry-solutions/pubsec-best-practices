@@ -1,7 +1,7 @@
 """Runtime check, run as a Databricks task AFTER libraries are installed.
 
 Proves, for this compute type:
-  1. the release on the Volume is complete and consistent (see verify_release);
+  1. the release on the Volume is complete and consistent (offline_wheelhouse.verify);
   2. every pinned package that applies to this machine is installed at exactly
      the pinned version (catches a preinstalled runtime version silently
      winning, or a partial install);
@@ -14,11 +14,11 @@ Raises on any failure (1-3). Prints one JSON line prefixed RESULT=.
 
 import argparse
 import importlib.metadata as md
+import importlib.util
 import json
 import platform
 import runpy
 import socket
-import sys
 
 
 def egress_open(host: str) -> bool:
@@ -32,14 +32,15 @@ def egress_open(host: str) -> bool:
 def main(argv=None) -> dict:
     ap = argparse.ArgumentParser()
     ap.add_argument("--release-dir", required=True)
-    ap.add_argument("--checks-dir", required=True, help="dir holding verify_release.py")
+    ap.add_argument("--kit", required=True, help="path to offline_wheelhouse.py")
     ap.add_argument(
         "--smoke-test", help="project import_smoke.py to run after verification (optional)"
     )
     ap.add_argument("--label", default="")
     a = ap.parse_args(argv)
-    sys.path.insert(0, a.checks_dir)
-    import verify_release
+    spec = importlib.util.spec_from_file_location("offline_wheelhouse", a.kit)
+    kit = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(kit)
 
     res = {
         "label": a.label,
@@ -48,20 +49,16 @@ def main(argv=None) -> dict:
         "failures": [],
     }
     try:
-        res["release"] = verify_release.verify(a.release_dir)
+        res["release"] = kit.verify(a.release_dir)
     except SystemExit as e:
         res["failures"].append(f"release: {e}")
 
-    try:
-        from packaging.markers import Marker
-    except ImportError:
-        from pip._vendor.packaging.markers import Marker
     with open(f"{a.release_dir}/requirements.txt") as f:
-        pinned = verify_release.parse_requirements(f.read())
+        pinned = kit.parse_requirements(f.read())
     expected = {
         name: r["version"]
         for name, r in pinned.items()
-        if r["marker"] is None or Marker(r["marker"]).evaluate()
+        if r["marker"] is None or kit.marker(r["marker"]).evaluate()
     }
     installed = {}
     for name, want in sorted(expected.items()):

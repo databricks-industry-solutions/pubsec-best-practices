@@ -1,12 +1,12 @@
 """Build real release directories in tmp_path with the real build code
-(fetch_wheels.build), from a fake uv.lock whose wheel URLs are file:// paths.
+(offline_wheelhouse.fetch_wheels), from a fake uv.lock whose wheel URLs are file:// paths.
 No Docker, Nexus or network needed."""
 
 import hashlib
 import json
 import pathlib
 
-import fetch_wheels
+import offline_wheelhouse as kit
 import pytest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -73,6 +73,6 @@ def make_mirror(tmp_path, packages=PACKAGES):
 def release(tmp_path):
     lock, export = make_mirror(tmp_path)
     rel = tmp_path / "releases" / "0123456789abcdef" / "py312"
-    fetch_wheels.build(lock, export, rel, minor=12, arches=["x86_64", "aarch64"], max_glibc=39)
+    kit.fetch_wheels(lock, export, rel, minor=12, arches=["x86_64", "aarch64"], max_glibc=39)
     (rel / "sbom.cdx.json").write_text(json.dumps({"bomFormat": "CycloneDX"}))
     return rel

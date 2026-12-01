@@ -1,6 +1,6 @@
 """Summarize the latest runtime_matrix run for a bundle target.
 
-  python3.12 scripts/summarize_run.py <bundle-target> <release_id>
+  python3 testing/summarize_run.py <bundle-target> <release_id>   (from the accelerator folder)
 
 One line per executed task attempt: arch, verify result, release, whether
 public PyPI was reachable. A task that SUCCEEDED but printed no RESULT is

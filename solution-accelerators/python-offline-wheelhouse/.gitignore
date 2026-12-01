@@ -2,8 +2,8 @@
 keys/
 *.key.pem
 .env.local
-local-nexus/.env.local
-local-nexus/ca/
+testing/local-nexus/.env.local
+testing/local-nexus/ca/
 out/
 build/
 tests/.tmp/

@@ -1,7 +1,0 @@
-{
-  "_comment": "One release per target. Each release holds wheels for every arch listed; pip picks the right one per machine. Serverless can run on x86_64 OR aarch64 (observed), so list both. max_glibc: newest glibc among the runtimes you target (serverless env 4/5 report manylinux_2_39).",
-  "targets": [
-    {"name": "py312", "python": "3.12", "arches": ["x86_64", "aarch64"], "max_glibc": "2_39",
-     "runtimes": ["serverless env 4", "serverless env 5", "DBR 16.4 LTS", "DBR 17.3 LTS"]}
-  ]
-}

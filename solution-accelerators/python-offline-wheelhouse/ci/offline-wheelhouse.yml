@@ -1,0 +1,74 @@
+# TEMPLATE: copy to .github/workflows/offline-wheelhouse.yml in your pipeline repo.
+# Not active in this mono-repo. Assumes tools/offline_wheelhouse.py, and at the repo
+# root: pyproject.toml, uv.lock, and a databricks.yml with a release_id variable.
+#
+# Pull requests: build the release (fails on a stale lock or a package without wheels).
+# main: build, publish to the Volume (a no-op if this lock is already published), and
+# deploy your bundle pinned to the release. Builds are reproducible: the same lock
+# gives the same release id and the same bytes.
+#
+# Runs on a SELF-HOSTED runner inside your network (GitHub-hosted runners can't reach
+# an on-prem mirror or a workspace behind IP access lists / PrivateLink), with
+# python3 >= 3.11 and pip.
+name: offline-wheelhouse
+
+on:
+  push:
+    branches: [main]
+  pull_request: {}
+  workflow_dispatch: {}
+
+concurrency:
+  group: offline-wheelhouse-${{ github.ref }}
+  cancel-in-progress: false               # never stop a publish halfway
+
+permissions:
+  contents: read
+  id-token: write                         # GitHub OIDC -> Databricks service principal (no stored token)
+
+env:
+  UV_INDEX_NEXUS_USERNAME: ${{ secrets.NEXUS_USER }}
+  UV_INDEX_NEXUS_PASSWORD: ${{ secrets.NEXUS_PASSWORD }}
+  SSL_CERT_FILE: /etc/pki/internal/ca-bundle.pem   # public roots + your internal CA, on the runner
+  PIP_INDEX_URL: ${{ vars.NEXUS_SIMPLE_URL }}      # where the runner installs uv from
+  PIP_CERT: /etc/pki/internal/ca-bundle.pem
+
+jobs:
+  build:
+    if: github.event_name == 'pull_request'
+    runs-on: [self-hosted, linux, x64, mirror-net]
+    steps:
+      # Third-party actions are pinned by full commit SHA. Re-vet before bumping.
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Install the uv version pinned in pyproject.toml
+        run: |
+          python3 -m pip install --user "uv==$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["tool"]["uv"]["required-version"].lstrip("="))')"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build the release
+        run: python3 tools/offline_wheelhouse.py build
+      - name: Scan the SBOM
+        # Replace with your scanner (Nexus IQ, an internal OSV mirror, ...).
+        run: ls out/*/py*/sbom.cdx.json
+
+  release:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, x64, mirror-net]
+    environment: dev                      # add required reviewers to gate publishing
+    env:
+      DATABRICKS_HOST: ${{ vars.DATABRICKS_HOST }}
+      DATABRICKS_AUTH_TYPE: github-oidc
+      DATABRICKS_CLIENT_ID: ${{ vars.DATABRICKS_SP_CLIENT_ID }}
+      BUNDLE_VAR_catalog: ${{ vars.CATALOG }}
+      BUNDLE_VAR_schema: ${{ vars.SCHEMA }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: databricks/setup-cli@e1dad86b08f6ea07707aea128ec4bfa76af8db55 # v1.28.0
+      - name: Install the uv version pinned in pyproject.toml
+        run: |
+          python3 -m pip install --user "uv==$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["tool"]["uv"]["required-version"].lstrip("="))')"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Build, publish, and deploy pinned to the release
+        run: |
+          release_dir=$(python3 tools/offline_wheelhouse.py build)
+          python3 tools/offline_wheelhouse.py publish "$release_dir" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
+          databricks bundle deploy -t dev --var release_id="$(python3 tools/offline_wheelhouse.py id)"

@@ -20,5 +20,5 @@ package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["src/wheelhouse_checks", "scripts"]   # how the checks are imported on a cluster
+pythonpath = ["."]
 python_files = "test_*.py"

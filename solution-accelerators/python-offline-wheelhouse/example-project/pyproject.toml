@@ -1,12 +1,12 @@
-# The dependency set being pinned. Replace this directory with your own project
-# (or point PROJECT_DIR at it). The tooling only needs pyproject.toml, uv.lock,
-# targets.json, and optionally import_smoke.py. Every package must ship wheels
-# for each target in targets.json; the build names any that don't.
+# The example dependency set this accelerator is tested with. In your pipeline repo,
+# these settings go in your own pyproject.toml (README, Part 2). Every package must
+# ship wheels for the build's targets (CPython 3.12, Linux x86_64 and aarch64); the
+# build names any that don't.
 [project]
 name = "example-pinned-deps"
 version = "0.1.0"
-# One release is built per target in targets.json. Keep this range equal to
-# the target Pythons so the lock never resolves for runtimes you don't build.
+# Keep this equal to the Python the release is built for, so the lock never
+# resolves for runtimes you don't build.
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "simplejson==3.19.3",   # compiled C extension

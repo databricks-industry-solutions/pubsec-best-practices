@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Adversarial checks for a built release, each in a clean python:3.12 container.
-#   tests/integration/test_release.sh out/<release_id>/<target>
+#   testing/integration/test_release.sh out/<release_id>/py312
 # Env: PROJECT_DIR (default example-project; its import_smoke.py runs after install),
 #      for the "live index" check only: NETWORK (Docker network that reaches
 #      https://nexus), AGENCY_CA_FILE (CA for that TLS), CI_PASS (read-only password).
 set -uo pipefail
 cd "$(dirname "$0")/../.."
 REL=$(realpath "${1:?release dir}"); PROJ=$(realpath "${PROJECT_DIR:-example-project}")
-CA=$(realpath "${AGENCY_CA_FILE:-local-nexus/ca/root-ca.crt}"); NET=${NETWORK:-wheelhouse-net}
-: "${CI_PASS:=$(grep '^CI_PASS=' local-nexus/.env.local 2>/dev/null | cut -d= -f2)}"; export CI_PASS
+CA=$(realpath "${AGENCY_CA_FILE:-testing/local-nexus/ca/root-ca.crt}"); NET=${NETWORK:-wheelhouse-net}
+: "${CI_PASS:=$(grep '^CI_PASS=' testing/local-nexus/.env.local 2>/dev/null | cut -d= -f2)}"; export CI_PASS
 NX_USER=${UV_INDEX_NEXUS_USERNAME:-ci-reader}
 NX_URL=$(python3 -c 'import sys,tomllib;d=tomllib.load(open(sys.argv[1],"rb"));print(next(i["url"] for i in d["tool"]["uv"]["index"] if i.get("default")))' "$PROJ/pyproject.toml")
 NX_HOST=$(python3 -c 'import sys,urllib.parse;print(urllib.parse.urlsplit(sys.argv[1]).hostname)' "$NX_URL")
@@ -16,7 +16,7 @@ R=/Volumes/cat/sch/packages/rel; T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 pass=0 fail=0; ok(){ echo "PASS  $1"; pass=$((pass+1)); }; bad(){ echo "FAIL  $1"; fail=$((fail+1)); }
 EXTRA=()
 run(){ local net=$1 dir=$2; shift 2
-  docker run --rm --network "$net" -v "${dir}:${R}:ro" -v "${PROJ}:/project:ro" -v "${CA}:/ca.pem:ro" -v "$PWD/src/wheelhouse_checks:/checks:ro" \
+  docker run --rm --network "$net" -v "${dir}:${R}:ro" -v "${PROJ}:/project:ro" -v "${CA}:/ca.pem:ro" -v "$PWD/offline_wheelhouse.py:/kit/offline_wheelhouse.py:ro" \
     -v "$(command -v uv):/usr/local/bin/uv:ro" -w / -e HOME=/tmp --user "$(id -u):$(id -g)" "${EXTRA[@]}" \
     python:3.12-slim-bookworm bash -c "$*"; }
 NETRC="printf 'machine $NX_HOST login $NX_USER password %s\\n' \"\$CI_PASS\" > /tmp/.netrc; chmod 600 /tmp/.netrc;"
@@ -44,8 +44,8 @@ run none "$T/moved" "python3 -m venv /tmp/v && /tmp/v/bin/pip install -q -r $R/r
   && ok "relocated copy installs unchanged (promotion = copy)" || bad "relocated copy"
 
 cp -r "$REL" "$T/plant"; chmod -R u+w "$T/plant"; cp "$T"/plant/wheelhouse/attrs-*.whl "$T/plant/wheelhouse/evil-9.9-py3-none-any.whl"
-out=$(run none "$T/plant" "python3 /checks/verify_release.py $R 2>&1"); [[ $? -ne 0 ]] && grep -q "unpinned wheel: wheelhouse/evil" <<<"$out" \
-  && ok "stray wheel in the wheelhouse: verify_release rejects" || bad "stray wheel not detected"
+out=$(run none "$T/plant" "python3 /kit/offline_wheelhouse.py verify $R 2>&1"); [[ $? -ne 0 ]] && grep -q "unpinned wheel: wheelhouse/evil" <<<"$out" \
+  && ok "stray wheel in the wheelhouse: verify rejects" || bad "stray wheel not detected"
 
 # Not a pass/fail: documents what lite does NOT protect against. A Volume writer
 # repackages a VALID wheel with an extra module and rewrites its hash.

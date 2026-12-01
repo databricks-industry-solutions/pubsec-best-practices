@@ -1,63 +1,37 @@
-# Runtime side: install an offline release from a UC Volume on each
-# compute type and verify it. The release path is content-addressed, so you
-# promote by pointing `release_id` (and catalog/schema) at a new location.
+# TEST BUNDLE for this accelerator (adopters don't need it): one job that installs
+# a release on every compute type and checks it. See README, "Testing this accelerator".
 #
-# Workspace/auth come from the standard Databricks CLI environment
-# (DATABRICKS_CONFIG_PROFILE or DATABRICKS_HOST + OAuth). Required variables
-# can be set with --var or BUNDLE_VAR_<name> (see env.example).
+# Workspace and auth come from the Databricks CLI environment
+# (DATABRICKS_CONFIG_PROFILE, or DATABRICKS_HOST + OAuth).
 bundle:
   name: python_offline_wheelhouse
 
 include:
-  - resources/*.yml
+  - testing/runtime_matrix.job.yml
 
 variables:
-  catalog:     {description: "Catalog holding the packages Volume"}
-  schema:      {description: "Schema holding the packages Volume"}
-  volume:      {default: packages}
-  release_id:  {description: "Content address printed by scripts/release_id.py (set by CI on deploy)"}
+  catalog: {description: "Catalog holding the packages Volume (use one with its own storage location)"}
+  schema: {description: "Schema holding the packages Volume"}
+  volume: {default: packages}
+  release_id: {description: "Printed by `python3 offline_wheelhouse.py id`"}
   target_name: {default: py312}
-  project_dir: {default: example-project, description: "Project whose import_smoke.py is run after install"}
+  project_dir: {default: example-project, description: "Project whose import_smoke.py runs after install"}
   classic_spark_version: {default: 16.4.x-scala2.12}
-  classic_node_type:     {default: m6id.large}
+  classic_node_type: {default: m6id.large}
   release_dir:
     default: /Volumes/${var.catalog}/${var.schema}/${var.volume}/releases/${var.release_id}/${var.target_name}
-  # Where CLASSIC tasks read the release. Defaults to the Volume. Override only if
-  # classic compute can't read the Volume's storage (run debug_classic_volume; see
-  # docs/results.md): publish the same release bytes to workspace files and point here.
-  classic_release_dir:
-    default: ${var.release_dir}
 
 targets:
   dev:
     mode: development
     default: true
 
-  # Promotion target: identical YAML, only the Volume differs. Bytes get there
-  # with scripts/promote.sh (copy + verify), never a rebuild. In a real setup,
-  # override catalog/schema (and the workspace) instead.
-  prod:
-    mode: development
-    workspace:
-      root_path: ~/.bundle/${bundle.name}/prod
-    variables:
-      volume: packages_prod
-
-  # Last resort, for when classic compute can't read the Volume's storage and moving the
-  # Volume to a catalog with its own storage location isn't possible: classic tasks
-  # install from a workspace-files copy of the same release.
-  classic_fallback:
-    mode: development
-    workspace:
-      root_path: ~/.bundle/${bundle.name}/classic_fallback
-    variables:
-      classic_release_dir: /Workspace/Users/${workspace.current_user.userName}/offline_wheelhouse_releases/${var.release_id}/${var.target_name}
-
-# Defense in depth: never sync credentials, build output, or local-only tooling.
+# Never sync credentials, build output, or local-only tooling.
 sync:
   exclude:
     - .env*
     - out/**
-    - local-nexus/**
     - ci/**
     - tests/**
+    - testing/local-nexus/**
+    - testing/integration/**

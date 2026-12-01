@@ -1,6 +1,6 @@
 """The build: pick the right wheels from uv.lock, check every byte, write an offline requirements.txt."""
 
-import fetch_wheels
+import offline_wheelhouse as kit
 import pytest
 
 from tests.conftest import ARM, X86, make_mirror
@@ -25,7 +25,7 @@ from tests.conftest import ARM, X86, make_mirror
     ],
 )
 def test_compatible(filename, arch, ok):
-    assert fetch_wheels.compatible(filename, 12, arch, 39) is ok
+    assert kit.compatible(filename, 12, arch, 39) is ok
 
 
 def test_requirements_are_offline_and_relocatable(release):
@@ -56,14 +56,14 @@ def test_missing_wheel_for_an_arch_fails_with_the_package_named(tmp_path):
         tmp_path, [("purec", "2.0", None, [f"purec-2.0-cp312-cp312-{X86}.whl"])]
     )
     with pytest.raises(SystemExit, match=r"purec==2.0: no wheel for CPython 3.12 on linux/aarch64"):
-        fetch_wheels.build(lock, export, tmp_path / "rel", 12, ["x86_64", "aarch64"], 39)
+        kit.fetch_wheels(lock, export, tmp_path / "rel", 12, ["x86_64", "aarch64"], 39)
     assert not (tmp_path / "rel" / "requirements.txt").exists()
 
 
 def test_sdist_only_package_fails(tmp_path):
     lock, export = make_mirror(tmp_path, [("docopt", "0.6.2", None, [])])
     with pytest.raises(SystemExit, match="docopt==0.6.2: no wheel"):
-        fetch_wheels.build(lock, export, tmp_path / "rel", 12, ["x86_64"], 39)
+        kit.fetch_wheels(lock, export, tmp_path / "rel", 12, ["x86_64"], 39)
 
 
 def test_mirror_serving_different_bytes_fails(tmp_path):
@@ -72,7 +72,7 @@ def test_mirror_serving_different_bytes_fails(tmp_path):
     )
     (tmp_path / "mirror" / "attrs-26.1.0-py3-none-any.whl").write_bytes(b"tampered")
     with pytest.raises(SystemExit, match="HASH MISMATCH attrs-26.1.0-py3-none-any.whl"):
-        fetch_wheels.build(lock, export, tmp_path / "rel", 12, ["x86_64"], 39)
+        kit.fetch_wheels(lock, export, tmp_path / "rel", 12, ["x86_64"], 39)
 
 
 def test_export_not_matching_lock_fails(tmp_path):
@@ -80,6 +80,6 @@ def test_export_not_matching_lock_fails(tmp_path):
         tmp_path, [("attrs", "26.1.0", None, ["attrs-26.1.0-py3-none-any.whl"])]
     )
     with pytest.raises(SystemExit, match="not in uv.lock"):
-        fetch_wheels.build(
+        kit.fetch_wheels(
             lock, export.replace("26.1.0", "25.0.0"), tmp_path / "rel", 12, ["x86_64"], 39
         )

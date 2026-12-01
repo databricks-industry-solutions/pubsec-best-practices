@@ -3,18 +3,18 @@
 import hashlib
 import shutil
 
+import offline_wheelhouse as kit
 import pytest
-import verify_release
 
 
 def expect_fail(release, reason):
     with pytest.raises(SystemExit) as e:
-        verify_release.verify(release)
+        kit.verify(release)
     assert reason in str(e.value), e.value
 
 
 def test_valid_release(release):
-    res = verify_release.verify(release)
+    res = kit.verify(release)
     assert res == {
         "ok": True,
         "release_id": "0123456789abcdef",
@@ -62,7 +62,7 @@ def test_header_removed(release):
 def test_relocated_release(release, tmp_path):
     moved = tmp_path / "prod" / "releases" / "0123456789abcdef" / "py312"
     shutil.copytree(release, moved)
-    assert verify_release.verify(moved)["ok"] is True
+    assert kit.verify(moved)["ok"] is True
 
 
 def test_trust_model_consistent_forgery_is_not_detected(release):
@@ -74,4 +74,4 @@ def test_trust_model_consistent_forgery_is_not_detected(release):
     whl.write_bytes(b"malicious but well-formed")
     reqs = release / "requirements.txt"
     reqs.write_text(reqs.read_text().replace(old, hashlib.sha256(whl.read_bytes()).hexdigest()))
-    assert verify_release.verify(release)["ok"] is True
+    assert kit.verify(release)["ok"] is True

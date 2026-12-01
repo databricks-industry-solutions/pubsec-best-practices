@@ -13,7 +13,7 @@ Each item is labeled:
 1. **`uv pip download` doesn't exist** (Verified, uv 0.13.5). `uv pip` has `compile`,
    `sync`, `install` and similar subcommands, but no `download`. You don't need one:
    `uv.lock` records every wheel's URL and sha256, so this accelerator downloads exactly
-   those files (`scripts/fetch_wheels.py`).
+   those files (`offline_wheelhouse.py build`).
 2. **Wrong uv credential variables** (Verified). uv has no `UV_HTTP_AUTH_*`. Name the
    index and use `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD`, or netrc.
 3. **`uv export` emits the project itself** (Verified). Without `--no-emit-project` you get
@@ -59,7 +59,7 @@ Each item is labeled:
     one release per Python minor you run.
 14. **A single platform tag** (for example `manylinux2014_x86_64`) misses packages that
     only publish newer `manylinux_2_28` wheels. Select wheels by the full manylinux range
-    up to the runtime's glibc (`max_glibc` in `targets.json`).
+    up to the runtime's glibc (`--max-glibc`, default 2.39).
 15. **sdist-only packages** need a build backend. At runtime there's no index to fetch one
     from. This accelerator refuses them at build time and names them (Verified with
     `docopt`). If you build them yourself, pin and hash-check the build backend too:
@@ -89,9 +89,11 @@ Each item is labeled:
     release is complete.
 21. **Stale wheels left in a shared wheelhouse** are a substitution vector, because
     `--find-links` sees them. Verify the exact file set, not just hashes of expected files.
-22. **Rebuilding per environment breaks "what you tested is what runs."** Wheels built
-    from sdists aren't byte-identical between builds (Verified), and a mirror can change
-    over time. Promote by copying bytes.
+22. **Rebuilding per environment can break "what you tested is what runs."** Wheels built
+    from sdists aren't byte-identical between builds (Verified). Building only from wheels
+    pinned by hash in `uv.lock` avoids this: two builds of the same lock gave identical
+    wheels and `requirements.txt` (Verified), and a mirror that changed a file fails the
+    build instead of changing it silently.
 23. **Unrestricted triggers.** A push from any branch can overwrite shared Volumes.
     Publish from `main` only, behind an approval gate, and serialize publishes with a
     concurrency group.
