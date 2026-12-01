@@ -94,11 +94,15 @@ This resolves through Nexus, writes the constraint to `pyproject.toml` and updat
 uv remove requests                      # drop it from pyproject.toml and uv.lock
 uv lock --upgrade-package requests      # move just this package to the newest allowed version
 uv lock --upgrade                       # re-resolve everything (review the diff)
-uv add --group dev pytest               # test-only tools; never shipped (CI exports --no-dev)
+uv add --group dev pytest               # test-only tools; never shipped (the build exports --no-dev)
 ```
 
-If you edit `pyproject.toml` by hand, run `uv lock` afterwards. CI fails a build when the
-lock doesn't match `pyproject.toml`, before anything is downloaded.
+If you edit `pyproject.toml` by hand, run `uv lock` afterwards; a build fails when the lock
+doesn't match `pyproject.toml`. After any change to `uv.lock`, update the committed release id:
+
+```bash
+python3 tools/offline_wheelhouse.py id --write release.yml
+```
 
 ### 2. Write the code
 
@@ -126,10 +130,11 @@ builds of the locked packages.
 
 ### 4. Commit and open a pull request
 
-Commit `pyproject.toml` **and** `uv.lock` together. On the pull request, CI (the template is
-in `ci/offline-wheelhouse.yml`):
+Commit `pyproject.toml`, `uv.lock` **and** `release.yml` together.
 
-1. fails if `uv.lock` is stale,
+On the **GitHub path**, the workflow (`ci/offline-wheelhouse.yml`) runs on the pull request:
+
+1. fails if `uv.lock` or `release.yml` is stale,
 2. builds the release from `uv.lock`: downloads the x86_64 and aarch64 wheels from Nexus and
    checks each against the lock's hashes. If a package has no wheel for a target, the build
    fails and names it. Pick a version that ships wheels, or build the wheel once and publish
@@ -139,33 +144,47 @@ in `ci/offline-wheelhouse.yml`):
 
 Pull requests build but never publish.
 
-### 5. Merge
+On the **job-step path**, nothing builds on the pull request. To catch a missing wheel before
+merging, run `python3 tools/offline_wheelhouse.py build` locally if your machine can reach
+Nexus.
 
-On `main`, behind the GitHub Environment approval, CI publishes the release to
-`/Volumes/<catalog>/<schema>/packages/releases/<release_id>/py312/` and deploys the bundle
-with `--var release_id=<release_id>`. The next job run installs `requests` from the Volume.
-The previous release is still there, so rolling back is a redeploy with the old ID.
+### 5. Merge and deploy
+
+- **GitHub path:** on `main`, behind the GitHub Environment approval, CI publishes the release
+  to `/Volumes/<catalog>/<schema>/packages/releases/<release_id>/py312/` and deploys the
+  bundle.
+- **Job-step path:** deploy the bundle as usual. The job's first task, `ensure_release`, builds
+  and publishes the release if it isn't on the Volume yet. To do that right away instead of in
+  the next scheduled run: `databricks bundle run <job> --only ensure_release`.
+
+The next run installs `requests` from the Volume. The previous release is still there, so
+rolling back is a redeploy of the previous commit.
 
 ### 6. Promote
 
-Deploy the same commit to the next environment. Its CI builds the same lock, which gives the
-same release id and the same bytes (every wheel is downloaded and checked against
-`uv.lock`, nothing is compiled), publishes it to that environment's Volume, and deploys with
-that `release_id`. So production runs exactly what you tested.
+Deploy the same commit to the next environment. Its CI or `ensure_release` task builds the
+same lock, which gives the same release id and the same bytes (every wheel is downloaded and
+checked against `uv.lock`, nothing is compiled), and publishes it to that environment's
+Volume. So production runs exactly what you tested.
 
 ## Wiring a job to the release
 
-Do this once per job. The release path comes from bundle variables, so CI only has to pass
-`release_id`.
+Do this once per job. `release_id` comes from the committed `release.yml`, so the release
+path always matches `uv.lock`. On the job-step path, also add the `ensure_release` task
+(README, Part 2 step 4).
 
 ```yaml
 # databricks.yml
+include:
+  - release.yml                        # defines release_id
+
 variables:
   catalog: {description: Catalog holding the packages Volume}
   schema: {description: Schema holding the packages Volume}
-  release_id: {description: Set by CI on deploy}
+  volume_dir:
+    default: /Volumes/${var.catalog}/${var.schema}/packages
   release_dir:
-    default: /Volumes/${var.catalog}/${var.schema}/packages/releases/${var.release_id}/py312
+    default: ${var.volume_dir}/releases/${var.release_id}/py312
 
 resources:
   jobs:
@@ -191,19 +210,15 @@ Other compute types read the same file:
 | Notebook, interactive or as a job task | First cell `%pip install -r <release_dir>/requirements.txt`, next cell `dbutils.library.restartPython()` |
 | Classic job cluster | `libraries: [{requirements: "${var.release_dir}/requirements.txt"}]` |
 
-See `resources/runtime_matrix.job.yml` and `notebooks/pip_install_and_verify.py` for the
+See `testing/runtime_matrix.job.yml` and `testing/pip_install_and_verify.py` for the
 versions of each that were tested.
 
-**Finding the release for interactive work.** `release_id` is computed from your committed
-lock, so you can get it without asking CI:
-
-```bash
-python3 tools/offline_wheelhouse.py id
-```
-
-That folder exists once CI has published the lock from `main`. To try a new dependency on
-Databricks before merging, build and publish to a dev Volume yourself (README, Part 2 step 5).
-Releases are content-addressed, so a dev release can't overwrite another one.
+**Finding the release for interactive work.** The release id is in `release.yml`, or run
+`python3 tools/offline_wheelhouse.py id`. That folder exists once the release has been
+published (by CI, or by an `ensure_release` run). To try a new dependency on Databricks
+before merging, deploy your branch to a dev target and run its `ensure_release` task, or
+build and publish to a dev Volume yourself (README, Part 2 step 5). Releases are
+content-addressed, so a dev release can't overwrite another one.
 
 ## Don'ts
 
@@ -212,7 +227,7 @@ Releases are content-addressed, so a dev release can't overwrite another one.
 | `%pip install somepackage` or `pip install` in pipeline code | Bypasses the lock. If egress isn't blocked it reaches public PyPI, and it fails when Nexus is down. |
 | Add `extra-index-url` or a second index | The only index is Nexus. `tests/test_example_project_policy.py` checks this (point its `EXAMPLE` path at your project). |
 | Inline script dependencies (`# /// script`) or `uv run --with` in jobs | They resolve from an index when the job runs, which is exactly what this design removes. |
-| Commit `pyproject.toml` without `uv.lock` | CI fails on a stale lock. |
+| Commit `pyproject.toml` without `uv.lock` and `release.yml` | The build or `ensure_release` fails on a stale lock or release id. |
 | Edit `uv.lock` by hand | The build downloads exactly the files and hashes it records. Regenerate it with `uv lock`. |
 | Hard-code a release path in code | Pass it through bundle variables so promotion and rollback are a redeploy. |
 
@@ -222,4 +237,5 @@ Releases are content-addressed, so a dev release can't overwrite another one.
 |---|---|
 | Jobs, notebooks, clusters installing from a published release | No. They only read the Volume. |
 | `uv add`, `uv lock`, `uv sync` on your machine | Yes. They need Nexus. |
-| CI building a new release | Yes. It waits until Nexus is back. |
+| `ensure_release` when the release is already on the Volume | No. It doesn't contact Nexus. |
+| CI or `ensure_release` building a new release | Yes. On the GitHub path the CI build fails and jobs keep the previous release. On the job-step path that job run fails at `ensure_release`; retry when Nexus is back, or redeploy the previous commit. |

@@ -9,8 +9,8 @@ installs from it.
 The Python counterpart to [`r-airgap-install`](../r-airgap-install/).
 
 **What you add to a pipeline repo:** one script (`offline_wheelhouse.py`; it uses Python,
-pip, `uv` and the Databricks CLI, nothing else), one CI workflow, and one line per job that
-points at the release.
+pip and `uv`, plus the Databricks CLI outside Databricks), one line per job that points at the
+release, and either a first task in your job or a CI workflow that builds releases.
 
 | You get | Because |
 |---|---|
@@ -31,42 +31,57 @@ write access (setup step 2).
 flowchart LR
   pypi["Public PyPI"] -->|"proxied"| nexus["Nexus mirror"]
 
-  subgraph build["Build side: inside your network"]
-    dev["Developer edits<br/>pyproject.toml"] -->|"uv lock"| lock["uv.lock in Git<br/>exact versions, wheel URLs, sha256"]
-    lock --> ci["CI runner<br/>offline_wheelhouse.py build"]
+  subgraph repo["Your pipeline repo"]
+    dev["Developer: uv add / uv lock,<br/>offline_wheelhouse.py id --write"] --> files["pyproject.toml, uv.lock,<br/>release.yml (release id)"]
   end
+  nexus -->|"resolve"| dev
 
-  nexus -->|"resolve"| lock
-  nexus -->|"wheels for x86_64 + aarch64<br/>each hash-checked against uv.lock"| ci
+  files --> build["offline_wheelhouse.py build + publish<br/>runs in GitHub CI, or in the job's<br/>ensure_release task"]
+  nexus -->|"wheels for x86_64 + aarch64,<br/>each hash-checked against uv.lock"| build
 
-  subgraph dbx["Databricks: installs never contact Nexus or PyPI"]
+  subgraph dbx["Databricks: your tasks never contact Nexus or PyPI"]
     vol[("UC Volume<br/>releases/release_id/py312/<br/>wheelhouse/ + requirements.txt")]
-    vol --> sl["Serverless job<br/>environment: -r requirements.txt"]
-    vol --> nb["Notebook<br/>%pip install -r requirements.txt"]
-    vol --> cl["Classic job<br/>requirements library"]
+    vol --> sl["Serverless task<br/>-r requirements.txt"]
+    vol --> nb["Notebook<br/>%pip install -r"]
+    vol --> cl["Classic task<br/>requirements library"]
   end
 
-  ci -->|"offline_wheelhouse.py publish<br/>once per lock change"| vol
+  build -->|"once per lock change,<br/>requirements.txt last"| vol
 ```
 
-- **Nexus is only needed when the lock changes.** It's used to resolve `uv.lock` and to
-  download wheels in CI. Jobs only read the Volume.
-- **The release id is a hash of `uv.lock`** (and the targets), so a changed lock gets a new
-  folder and the old one stays for rollback.
+- **Nexus is only needed when the lock changes:** to resolve `uv.lock`, and to download the
+  wheels when a release is built. Your tasks only read the Volume.
+- **The release id is a hash of `uv.lock`** (and the targets), committed in `release.yml`, so
+  a changed lock gets a new folder and the old one stays for rollback.
+- **A release is built in one of two places:** a GitHub workflow, or an `ensure_release` task
+  at the start of your job (see Getting started).
 - **Not shown:** compute can still reach public PyPI unless egress is blocked (setup step 4).
 
 ## Getting started
 
 A platform team does **Part 1** once per workspace. Each pipeline repo does **Part 2** once.
-**Part 3** is everyday use. Every command below was run as written while building this
-accelerator, except the GitHub workflow itself (its commands were run by hand) and the OIDC
-setup.
+**Part 3** is everyday use.
+
+There are **two ways to build releases**. Pick one per repo; everything else is the same.
+
+| | **Job step** (`ensure_release` task) | **GitHub Actions** |
+|---|---|---|
+| Where the build runs | The first task of your Databricks job | A self-hosted CI runner |
+| Extra infrastructure | None: compute that can reach Nexus | A runner inside your network, a CI service principal with OIDC |
+| Nexus in a job run's path | Only the first run after a dependency change (or none, if you run that task right after deploying) | Never |
+| Who writes the Volume | The pipeline's job identity (give each pipeline or team its own Volume) | The CI service principal only |
+| "This package has no aarch64 wheel" | On the first run, or locally | On the pull request |
+| Extra time per job run | About 30 seconds to 2 minutes for the `ensure_release` task | None |
+
+Every command below was run as written while building this accelerator, except the GitHub
+workflow itself (its commands were run by hand), the OIDC setup, and `--ca-file` (no internal
+CA in the test environment).
 
 ### Part 1: One-time setup (platform team)
 
-**1. A Python mirror.** A Nexus (or similar) PyPI proxy that your CI runner can reach, and a
-read-only user for CI. A *proxy* fetches anything on PyPI on demand; for an allowlist, use
-Nexus Firewall/IQ policies or a curated hosted repository.
+**1. A Python mirror.** A Nexus (or similar) PyPI proxy, and a read-only user. A *proxy*
+fetches anything on PyPI on demand; for an allowlist, use Nexus Firewall/IQ policies or a
+curated hosted repository.
 
 **2. A Volume for releases, in a catalog with its own storage location.** On one GovCloud
 workspace, classic clusters couldn't read a catalog that kept its data in the metastore's
@@ -79,26 +94,35 @@ databricks schemas create <schema> <catalog>
 databricks volumes create <catalog> <schema> packages MANAGED
 ```
 
-Grant access. Only CI writes; jobs only read.
+Grant access. Whoever can write the Volume controls what jobs install.
 
 ```sql
--- The CI service principal: publishes releases and reads them back to check them.
-GRANT USE CATALOG  ON CATALOG <catalog>                  TO `<ci-service-principal>`;
-GRANT USE SCHEMA   ON SCHEMA  <catalog>.<schema>          TO `<ci-service-principal>`;
-GRANT READ VOLUME  ON VOLUME  <catalog>.<schema>.packages TO `<ci-service-principal>`;
-GRANT WRITE VOLUME ON VOLUME  <catalog>.<schema>.packages TO `<ci-service-principal>`;
+-- The identity that builds releases: the CI service principal (GitHub path), or the
+-- pipeline's job identity (job-step path). It also reads releases back to check them.
+GRANT USE CATALOG  ON CATALOG <catalog>                  TO `<builder>`;
+GRANT USE SCHEMA   ON SCHEMA  <catalog>.<schema>          TO `<builder>`;
+GRANT READ VOLUME  ON VOLUME  <catalog>.<schema>.packages TO `<builder>`;
+GRANT WRITE VOLUME ON VOLUME  <catalog>.<schema>.packages TO `<builder>`;
 
--- Each user, group or service principal your jobs run as: read only.
+-- Every other user, group or service principal that runs jobs from this Volume: read only.
 GRANT USE CATALOG  ON CATALOG <catalog>                  TO `<job-identity>`;
 GRANT USE SCHEMA   ON SCHEMA  <catalog>.<schema>          TO `<job-identity>`;
 GRANT READ VOLUME  ON VOLUME  <catalog>.<schema>.packages TO `<job-identity>`;
 ```
 
-**3. A CI runner and identity.** A self-hosted runner inside your network that can reach
-Nexus and the workspace, with `python3` ≥ 3.11 and pip, and a CA bundle that includes your
-internal root (`SSL_CERT_FILE`). A Databricks service principal for CI with the grants above
-and permission to deploy bundles, authenticated from GitHub with OIDC workload identity
-federation instead of a stored token.
+On the job-step path, give each pipeline or team its own Volume. A job identity already runs
+its own pipeline's code, so writing its own releases adds little; what you want to prevent is
+one pipeline changing another's packages.
+
+**3. Where builds run.**
+- *Job step:* Databricks compute that can reach Nexus (serverless with a network policy, or
+  classic in your VPC). Put the read-only Nexus user in a secret scope, with keys `username`
+  and `password`. If Nexus uses an internal CA, put a CA bundle (public roots plus your root)
+  on a Volume for `--ca-file`.
+- *GitHub:* a self-hosted runner inside your network that can reach Nexus and the workspace,
+  with `python3` ≥ 3.11 and pip, and a CA bundle that includes your internal root
+  (`SSL_CERT_FILE`). A Databricks service principal for CI with the grants above and permission
+  to deploy bundles, authenticated from GitHub with OIDC workload identity federation.
 
 **4. Egress controls (recommended).** Releases never use public PyPI, but a user's own
 `%pip install foo` would, and public PyPI was reachable from every compute type tested. Block
@@ -112,25 +136,24 @@ The end state:
 ```
 my-pipeline/
 ├── pyproject.toml                        # your dependencies + the Nexus index (you edit this)
-├── uv.lock                               # generated by uv (commit it)
+├── uv.lock                               # generated by uv
+├── release.yml                           # release id, generated from uv.lock
 ├── databricks.yml                        # your jobs, pointed at the release
 ├── src/                                  # your pipeline code (unchanged)
 ├── tools/offline_wheelhouse.py           # copied from this accelerator
-└── .github/workflows/offline-wheelhouse.yml
+└── .github/workflows/offline-wheelhouse.yml   # GitHub path only
 ```
 
-**1. Copy two files** from this accelerator:
+**1. Copy the script** from this accelerator (and, for the GitHub path, the workflow):
 
 ```bash
 ACC=<path to>/solution-accelerators/python-offline-wheelhouse
-mkdir -p tools .github/workflows
-cp "$ACC/offline_wheelhouse.py" tools/
-cp "$ACC/ci/offline-wheelhouse.yml" .github/workflows/
+mkdir -p tools && cp "$ACC/offline_wheelhouse.py" tools/
+mkdir -p .github/workflows && cp "$ACC/ci/offline-wheelhouse.yml" .github/workflows/   # GitHub path only
 echo "out/" >> .gitignore        # build output: never commit it or sync it to the workspace
 ```
 
-**2. Declare your dependencies** in `pyproject.toml` at the repo root, then run `uv lock` and
-commit both files:
+**2. Declare your dependencies** in `pyproject.toml` at the repo root:
 
 ```toml
 [project]
@@ -152,16 +175,29 @@ url = "https://nexus.example.internal/repository/pypi-proxy/simple/"
 default = true                               # replaces PyPI; don't add other indexes
 ```
 
-**3. Point your jobs at the release.** Add these variables to `databricks.yml` and reference
-`requirements.txt` from every task that needs the packages:
+Then lock, write the release id, and commit all three files:
+
+```bash
+uv lock
+python3 tools/offline_wheelhouse.py id --write release.yml
+git add pyproject.toml uv.lock release.yml
+```
+
+**3. Point your jobs at the release.** In `databricks.yml`, include `release.yml` (it defines
+`release_id`), add these variables, and reference `requirements.txt` from every task that
+needs the packages:
 
 ```yaml
+include:
+  - release.yml
+
 variables:
   catalog: {description: Catalog holding the packages Volume}
   schema: {description: Schema holding the packages Volume}
-  release_id: {description: Set by CI on deploy}
+  volume_dir:
+    default: /Volumes/${var.catalog}/${var.schema}/packages
   release_dir:
-    default: /Volumes/${var.catalog}/${var.schema}/packages/releases/${var.release_id}/py312
+    default: ${var.volume_dir}/releases/${var.release_id}/py312
 
 resources:
   jobs:
@@ -188,9 +224,39 @@ In a notebook, run `%pip install -r <release_dir>/requirements.txt` in the first
 or individual wheels anywhere. Your code just imports the packages; it never calls `pip` or
 `uv`.
 
-**4. Configure the CI workflow.** On each pull request it builds the release. On merge to
-`main` it builds, publishes (a no-op if that lock is already published), and deploys your
-bundle with `--var release_id=<id>`. Set:
+**4. Choose how releases are built.**
+
+*Job step:* add an `ensure_release` task that runs first, and make your tasks depend on it.
+It checks the release is on the Volume and builds and publishes it if not. Each task installs
+its packages when it starts, so the release is there by then.
+
+```yaml
+      environments:
+        - environment_key: build            # only for ensure_release: it needs uv
+          spec:
+            environment_version: "4"
+            dependencies: ["uv==0.13.5"]     # the version in pyproject.toml
+        # ...your "default" environment from step 3
+      tasks:
+        - task_key: ensure_release
+          environment_key: build
+          spark_python_task:
+            python_file: ./tools/offline_wheelhouse.py
+            parameters: [ensure, --project, "${workspace.file_path}", --volume, "${var.volume_dir}",
+                         --expect, "${var.release_id}", --secret-scope, <scope>]
+                         # add --ca-file /Volumes/.../ca-bundle.pem for an internal CA
+        - task_key: transform_serverless
+          depends_on: [{task_key: ensure_release}]
+          # ...as in step 3; same for every other task
+```
+
+`--expect` makes the task fail in seconds if `release.yml` wasn't updated after `uv lock`.
+When the release already exists, the task doesn't contact Nexus at all. Two runs that start at
+once both build the same release; that's safe (tested), because builds are reproducible.
+
+*GitHub:* the workflow you copied builds on every pull request (and checks `release.yml`). On
+merge to `main` it builds, publishes (a no-op if the release exists), and deploys your bundle.
+Set:
 
 | Kind | Name | Value |
 |---|---|---|
@@ -203,17 +269,26 @@ bundle with `--var release_id=<id>`. Set:
 
 Replace the "Scan the SBOM" step with your vulnerability scanner.
 
-**5. Ship the first release.** Merge a pull request with steps 1 to 4. By hand, from a machine
-that can reach Nexus and the workspace:
+**5. Ship the first release.**
+
+*Job step:* deploy and run. To build right away, rather than in the first scheduled run, run
+only the `ensure_release` task after each deploy:
+
+```bash
+databricks bundle deploy --var catalog=<catalog> --var schema=<schema>
+databricks bundle run my_pipeline --only ensure_release --var catalog=<catalog> --var schema=<schema>
+```
+
+*GitHub:* merge a pull request with steps 1 to 4. By hand, from a machine that can reach Nexus
+and the workspace:
 
 ```bash
 export UV_INDEX_NEXUS_USERNAME=<user> UV_INDEX_NEXUS_PASSWORD=<password>
 export SSL_CERT_FILE=<ca-bundle.pem>                 # if Nexus uses an internal CA
 release_dir=$(python3 tools/offline_wheelhouse.py build)
 python3 tools/offline_wheelhouse.py publish "$release_dir" /Volumes/<catalog>/<schema>/packages
-RID=$(python3 tools/offline_wheelhouse.py id)
-databricks bundle deploy --var catalog=<catalog> --var schema=<schema> --var release_id=$RID
-databricks bundle run my_pipeline --var catalog=<catalog> --var schema=<schema> --var release_id=$RID
+databricks bundle deploy --var catalog=<catalog> --var schema=<schema>
+databricks bundle run my_pipeline --var catalog=<catalog> --var schema=<schema>
 ```
 
 ### Part 3: Day to day
@@ -227,24 +302,23 @@ uv lock --upgrade-package requests       # upgrade one package within its constr
 uv remove pyyaml                         # remove
 uv add --group dev pytest                # test-only tools: never shipped in the release
 uv sync && uv run pytest                 # test against the locked versions
+python3 tools/offline_wheelhouse.py id --write release.yml    # after any change to uv.lock
 ```
 
-Commit `pyproject.toml` and `uv.lock` together and open a pull request. Merging publishes a new
-release and deploys your jobs pointed at it; until then they keep the old one. See the
-[developer guide](docs/developer-guide.md) for the full walkthrough.
+Commit `pyproject.toml`, `uv.lock` and `release.yml` together and open a pull request. After
+it's deployed, the next run (job step) or the merge (GitHub) builds the new release; jobs keep
+using the old one until then. See the [developer guide](docs/developer-guide.md).
 
-**Promote to another environment.** Deploy the same commit there: that environment's CI builds
-the same release id with the same bytes and publishes it to that environment's Volume. By hand,
-`build` then `publish` to the other Volume, and `databricks bundle deploy -t <target>` with the
-same `release_id`.
+**Promote to another environment.** Deploy the same commit there. The same lock gives the same
+release id and the same bytes, built for that environment's Volume by its `ensure_release`
+task or its CI.
 
-**Roll back.** Releases are never overwritten, so the previous one is still there:
+**Roll back.** Releases are never overwritten, so the previous one is still there. Redeploy
+the previous commit, or for an immediate fix:
 
 ```bash
 databricks bundle deploy --var release_id=<previous_release_id> ...
 ```
-
-To make it stick, also revert the `uv.lock` commit; the reverted lock has the same release id.
 
 **See which release a job uses**
 
@@ -264,21 +338,24 @@ databricks fs rm -r dbfs:/Volumes/<catalog>/<schema>/packages/releases/<release_
 
 | Message | Where | Cause and fix |
 |---|---|---|
-| ``The lockfile at `uv.lock` needs to be updated`` | build | `pyproject.toml` changed without re-locking. Run `uv lock` and commit both files. |
+| ``The lockfile at `uv.lock` needs to be updated`` | build | `pyproject.toml` changed without re-locking. Run `uv lock`, then `id --write release.yml`, and commit. |
+| `FAIL stale release id` or `release.yml is stale` | `ensure_release` / CI | `uv.lock` changed but `release.yml` didn't. Run `python3 tools/offline_wheelhouse.py id --write release.yml` and commit. |
 | `<package>==<version>: no wheel for CPython 3.12 on linux/aarch64` | build | That package ships no wheel for a target. Pick a version that does, or build the wheel and publish it to your mirror. Don't drop aarch64: serverless runs on it. |
 | `HASH MISMATCH <file>` | build | The mirror served different bytes than `uv.lock` records. Investigate the mirror; never edit `uv.lock` by hand. |
-| `build needs a working 'packaging' library` | build | The runner's Python has a broken distro copy of `packaging`. Run `python3 -m pip install packaging`. |
-| `The library file does not exist`, or `Could not open requirements file` | job | The release id isn't published (`databricks fs ls` the releases folder), or, on classic only, classic compute can't read the Volume's storage: run the `debug_classic_volume` task (see "Testing this accelerator") and use a catalog with its own storage location. |
+| `build needs a working 'packaging' library` | build | The machine's Python has a broken distro copy of `packaging`. Run `python3 -m pip install packaging`. |
+| `The library file does not exist`, or `Could not open requirements file` | job | The release isn't published (`databricks fs ls` the releases folder; on the job-step path, check `ensure_release` ran first), or, on classic only, classic compute can't read the Volume's storage: run the `debug_classic_volume` task (see "Testing this accelerator") and use a catalog with its own storage location. |
 | `No matching distribution found for <package>` | job | The job's runtime doesn't run Python 3.12, the version releases are built for (serverless env 4 and 5, DBR 16.4 and 17.3 LTS do). Use one of those runtimes. |
 | A package is installed at a different version than pinned | job | Databricks `%pip` keeps some core packages fixed. Pin the version the runtime ships, or keep the dependency set minimal. |
 
 ## Reference
 
 ```
-python3 offline_wheelhouse.py id      [--project DIR]
+python3 offline_wheelhouse.py id      [--project DIR] [--write FILE | --check FILE]
 python3 offline_wheelhouse.py build   [--project DIR] [--out DIR] [--python 3.12] [--arch ARCH]... [--max-glibc 2.39]
 python3 offline_wheelhouse.py verify  RELEASE_DIR
 python3 offline_wheelhouse.py publish RELEASE_DIR /Volumes/<catalog>/<schema>/<volume>
+python3 offline_wheelhouse.py ensure  --volume /Volumes/<catalog>/<schema>/<volume> [--project DIR]
+                                      [--expect ID] [--secret-scope SCOPE] [--ca-file PEM]
 ```
 
 `build`:
@@ -291,8 +368,10 @@ python3 offline_wheelhouse.py publish RELEASE_DIR /Volumes/<catalog>/<schema>/<v
 4. Proves the set installs offline on each architecture with `pip install --dry-run`.
 5. Runs `verify`: every wheel pinned, every pin has a wheel, nothing extra.
 
-`publish` uploads to `releases/<release_id>/py312/`, never overwrites, uploads
-`requirements.txt` last, then downloads the copy and runs `verify` on it. A release:
+`publish` writes to `releases/<release_id>/py312/` (plain file copies on Databricks, the
+Databricks CLI elsewhere), never overwrites, writes `requirements.txt` last, and runs `verify`
+on the published copy. `ensure` checks `--expect` against `uv.lock`, then either verifies the
+existing release (no network needed) or runs `build` and `publish`. A release:
 
 ```
 releases/f791b2fc63e82431/py312/

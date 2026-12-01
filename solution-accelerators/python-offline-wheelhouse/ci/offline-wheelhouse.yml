@@ -1,6 +1,7 @@
-# TEMPLATE: copy to .github/workflows/offline-wheelhouse.yml in your pipeline repo.
-# Not active in this mono-repo. Assumes tools/offline_wheelhouse.py, and at the repo
-# root: pyproject.toml, uv.lock, and a databricks.yml with a release_id variable.
+# TEMPLATE for the GitHub path: copy to .github/workflows/offline-wheelhouse.yml in your
+# pipeline repo. (The other option, building in the job's first task, needs no workflow.)
+# Not active in this mono-repo. Assumes tools/offline_wheelhouse.py, and at the repo root:
+# pyproject.toml, uv.lock, release.yml, and a databricks.yml that includes release.yml.
 #
 # Pull requests: build the release (fails on a stale lock or a package without wheels).
 # main: build, publish to the Volume (a no-op if this lock is already published), and
@@ -44,6 +45,8 @@ jobs:
         run: |
           python3 -m pip install --user "uv==$(python3 -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["tool"]["uv"]["required-version"].lstrip("="))')"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Check release.yml matches uv.lock
+        run: python3 tools/offline_wheelhouse.py id --check release.yml
       - name: Build the release
         run: python3 tools/offline_wheelhouse.py build
       - name: Scan the SBOM
@@ -71,4 +74,5 @@ jobs:
         run: |
           release_dir=$(python3 tools/offline_wheelhouse.py build)
           python3 tools/offline_wheelhouse.py publish "$release_dir" "/Volumes/$BUNDLE_VAR_catalog/$BUNDLE_VAR_schema/packages"
-          databricks bundle deploy -t dev --var release_id="$(python3 tools/offline_wheelhouse.py id)"
+          python3 tools/offline_wheelhouse.py id --check release.yml
+          databricks bundle deploy -t dev     # release_id comes from release.yml

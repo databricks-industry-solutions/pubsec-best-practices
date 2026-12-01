@@ -65,6 +65,24 @@ Earlier serverless runs used the catalog without one, so serverless reads both.
 Only x86_64 was scheduled for serverless on GovCloud during these runs. aarch64 is covered by
 the same wheelhouse but wasn't observed there.
 
+## Job-step path (`ensure_release` task), commercial AWS workspace
+
+A pipeline repo using only `tools/offline_wheelhouse.py`, with `release.yml` included in its
+bundle and an `ensure_release` first task on serverless (environment 4, `uv==0.13.5`). The
+lock pointed at an index that workspace's serverless compute can reach, standing in for Nexus.
+
+| Test | Result |
+|---|---|
+| Release not on the Volume: `ensure_release` builds (12 wheels, offline resolution proven for both arches) and publishes by file copy | pass |
+| Then, in the same run, a serverless task (aarch64) and a classic DBR 16.4 task (x86_64) install from that release | pass: tasks install their packages when they start |
+| Release already on the Volume: `ensure_release` checks it and exits, without contacting the index | pass; about 30 s of task execution, 34 to 109 s in total depending on whether serverless had the environment cached |
+| Bundle deployed with a release id that doesn't match `uv.lock` | `ensure_release` fails in seconds with the fix to run; downstream tasks are skipped |
+| `--secret-scope` (credentials read from a Databricks secret scope) | pass |
+| Two runs started at the same second on a release that didn't exist yet | both built and published it, both downstream tasks passed, and the published release verifies |
+| `uv export --locked` (the stale-lock check) with no network, on a current lock | passes: the warm path needs no network |
+
+Not tested: `--ca-file`, because the test environment has no internal CA.
+
 ## Findings that only showed up on live compute
 
 1. **Serverless can run on aarch64.** With an x86_64-only wheelhouse (an earlier iteration of

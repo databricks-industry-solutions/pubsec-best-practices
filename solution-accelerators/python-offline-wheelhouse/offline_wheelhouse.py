@@ -3,10 +3,14 @@
 
 Copy this one file into your pipeline repo (for example tools/offline_wheelhouse.py).
 
-  python3 offline_wheelhouse.py id      [--project DIR]
+  python3 offline_wheelhouse.py id      [--project DIR] [--write FILE | --check FILE]
   python3 offline_wheelhouse.py build   [--project DIR] [--out DIR]
   python3 offline_wheelhouse.py verify  RELEASE_DIR
   python3 offline_wheelhouse.py publish RELEASE_DIR /Volumes/<catalog>/<schema>/<volume>
+  python3 offline_wheelhouse.py ensure  --volume /Volumes/<catalog>/<schema>/<volume> [--expect ID]
+
+id       Prints the release id for uv.lock. --write FILE writes it as a bundle variables
+         file (release.yml) to commit next to uv.lock; --check FILE fails if it's stale.
 
 build    Runs `uv export --locked` (fails if uv.lock is stale), downloads every wheel a
          CPython Linux runtime needs on each target architecture, checks each against
@@ -15,9 +19,14 @@ build    Runs `uv export --locked` (fails if uv.lock is stale), downloads every 
          SBOM. Then proves the set installs offline on every architecture. A package
          with no compatible wheel fails the build, named. Prints the release directory.
          The same lock always gives the same release id and the same bytes.
-publish  Copies a release to VOLUME/releases/<release_id>/py3XX/ with the Databricks CLI.
+publish  Copies a release to VOLUME/releases/<release_id>/py3XX/: with plain file copies
+         when /Volumes is mounted (on Databricks), otherwise with the Databricks CLI.
          Never overwrites. requirements.txt goes last, so jobs never see a partial
-         release. The uploaded copy is downloaded again and checked.
+         release. The published copy is checked.
+ensure   For a pipeline's first task: if the release for uv.lock is on the Volume, check it
+         and exit; otherwise build and publish it. --expect fails fast if the committed
+         release id doesn't match uv.lock. --secret-scope reads mirror credentials from a
+         Databricks secret scope (keys: username, password); --ca-file trusts an internal CA.
 verify   Checks a release is complete and consistent. This catches corruption and
          partial copies; it is not authentication (restrict who can write the Volume).
 
@@ -233,6 +242,40 @@ def fetch_wheels(
     return {"packages": len(kept), "wheels": files}
 
 
+def find_uv() -> str:
+    """Prefer the uv installed next to this interpreter (for example by a job environment
+    pinning `uv==<version>`) over whatever uv is on PATH."""
+    sibling = pathlib.Path(sys.executable).parent / "uv"
+    if sibling.is_file():
+        return str(sibling)
+    try:
+        import uv  # the uv package from PyPI ships the binary
+
+        return uv.find_uv_bin()
+    except Exception:  # noqa: BLE001 - not installed as a package
+        pass
+    return shutil.which("uv") or sys.exit("needs uv (the version pinned in pyproject.toml)")
+
+
+def check_lock(project: pathlib.Path, out: pathlib.Path) -> None:
+    """Export the locked requirements; fails if uv.lock doesn't match pyproject.toml."""
+    run(
+        [
+            find_uv(),
+            "export",
+            "--project",
+            str(project),
+            "--no-dev",
+            "--no-emit-project",
+            "-q",
+            "--locked",
+            "--no-header",
+            "-o",
+            str(out),
+        ]
+    )
+
+
 def run(cmd: list[str]) -> None:
     rc = subprocess.run(cmd).returncode
     if rc != 0:
@@ -247,9 +290,7 @@ def build(
     max_glibc: str,
     index_name: str,
 ) -> pathlib.Path:
-    uv = shutil.which("uv") or sys.exit(
-        "build needs uv on PATH (the version pinned in pyproject.toml)"
-    )
+    uv = find_uv()
     minor, glibc = int(python.split(".")[1]), glibc_minor(max_glibc)
     rid, target = release_id(project, python, arches, max_glibc), f"py3{minor}"
     final = out_root / rid / target
@@ -257,7 +298,7 @@ def build(
         tmp = pathlib.Path(t)
         locked = tmp / "locked.txt"
         export = [uv, "export", "--project", str(project), "--no-dev", "--no-emit-project", "-q"]
-        run(export + ["--locked", "--no-header", "-o", str(locked)])  # stale lock fails here
+        check_lock(project, locked)  # a stale lock fails here
         if (final / "requirements.txt").is_file():
             log(f"release {rid} already built")
             return final
@@ -371,9 +412,30 @@ def databricks(*args: str, check: bool = True) -> subprocess.CompletedProcess:
     return r
 
 
+def publish_local(src: pathlib.Path, dest: pathlib.Path) -> str:
+    """Publish by plain file copies, for when /Volumes is mounted (on Databricks).
+    Safe if two runs publish the same release at once: builds are reproducible, so both
+    write identical files, and requirements.txt is always written last."""
+    if (dest / "requirements.txt").is_file():
+        log(f"already published, never overwritten: {dest}")
+    else:
+        log(f"copying -> {dest}")
+        (dest / "wheelhouse").mkdir(parents=True, exist_ok=True)
+        for f in [*sorted((src / "wheelhouse").glob("*.whl")), src / "sbom.cdx.json"]:
+            target = dest / f.relative_to(src)
+            if f.is_file() and not (target.is_file() and target.read_bytes() == f.read_bytes()):
+                shutil.copyfile(f, target)
+        shutil.copyfile(src / "requirements.txt", dest / "requirements.txt")  # last
+    verify(dest)
+    log("checked the published copy")
+    return str(dest)
+
+
 def publish(src: pathlib.Path, volume: str) -> str:
     verify(src)
     rid, target = src.parent.name, src.name
+    if pathlib.Path(volume).is_dir():  # /Volumes is mounted: we're on Databricks
+        return publish_local(src, pathlib.Path(volume) / "releases" / rid / target)
     dest = f"dbfs:{volume.rstrip('/')}/releases/{rid}/{target}"
     listing = databricks("fs", "ls", dest, check=False)
     if listing.returncode == 0 and "requirements.txt" in listing.stdout.split():
@@ -395,6 +457,67 @@ def publish(src: pathlib.Path, volume: str) -> str:
         verify(copy)
     log("checked the copy on the Volume")
     return dest[5:]
+
+
+# --- Committed release id and the job-step path -----------------------------------
+
+RELEASE_FILE = """# Generated from uv.lock by `python3 tools/offline_wheelhouse.py id --write {name}`.
+# Commit it with uv.lock. Don't edit by hand.
+variables:
+  release_id:
+    description: The offline release built from uv.lock
+    default: {rid}
+"""
+
+
+def committed_id(path: pathlib.Path) -> str | None:
+    m = (
+        re.search(r"^\s*default:\s*([0-9a-f]{16})\s*$", path.read_text(), re.M)
+        if path.is_file()
+        else None
+    )
+    return m.group(1) if m else None
+
+
+def ensure(
+    project: pathlib.Path,
+    volume: str,
+    expect: str | None,
+    python: str,
+    arches,
+    max_glibc: str,
+    index_name: str,
+    secret_scope: str | None,
+    ca_file: str | None,
+) -> str:
+    rid = release_id(project, python, arches, max_glibc)
+    if expect and expect != rid:
+        raise SystemExit(
+            f"FAIL stale release id: the bundle says {expect} but uv.lock gives {rid}. "
+            "Run `python3 tools/offline_wheelhouse.py id --write release.yml` and commit it."
+        )
+    if ca_file:
+        os.environ["SSL_CERT_FILE"] = os.environ["PIP_CERT"] = ca_file
+    if secret_scope:
+        from databricks.sdk.runtime import dbutils  # available on Databricks compute
+
+        for key in ("username", "password"):
+            os.environ.setdefault(
+                f"UV_INDEX_{index_name.upper()}_{key.upper()}",
+                dbutils.secrets.get(secret_scope, key),
+            )
+    dest = pathlib.Path(volume) / "releases" / rid / f"py3{python.split('.')[1]}"
+    if (dest / "requirements.txt").is_file():
+        with tempfile.TemporaryDirectory() as t:
+            check_lock(project, pathlib.Path(t) / "locked.txt")  # pyproject.toml edited, lock not?
+        verify(dest)
+        log(f"release {rid} is already on the Volume")
+        return str(dest)
+    log(f"release {rid} is not on the Volume yet: building it")
+    with tempfile.TemporaryDirectory() as t:
+        return publish(
+            build(project, pathlib.Path(t), python, arches, max_glibc, index_name), volume
+        )
 
 
 # --- Command line ------------------------------------------------------------------
@@ -422,7 +545,12 @@ def main(argv=None) -> None:
         default=DEFAULT_MAX_GLIBC,
         help=f"newest glibc among runtimes (default: {DEFAULT_MAX_GLIBC})",
     )
-    sub.add_parser("id", parents=[targets], help="print the release id for the current lock")
+    i = sub.add_parser("id", parents=[targets], help="print the release id for the current lock")
+    group = i.add_mutually_exclusive_group()
+    group.add_argument(
+        "--write", metavar="FILE", help="write it as a bundle variables file (release.yml)"
+    )
+    group.add_argument("--check", metavar="FILE", help="fail if FILE doesn't hold the current id")
     b = sub.add_parser("build", parents=[targets], help="build a release from uv.lock")
     b.add_argument("--out", default="out", help="output directory (default: out)")
     b.add_argument(
@@ -435,12 +563,47 @@ def main(argv=None) -> None:
     p = sub.add_parser("publish", help="publish a release to a UC Volume")
     p.add_argument("release_dir")
     p.add_argument("volume", help="/Volumes/<catalog>/<schema>/<volume>")
+    e = sub.add_parser(
+        "ensure", parents=[targets], help="job step: make sure the release is on the Volume"
+    )
+    e.add_argument("--volume", required=True, help="/Volumes/<catalog>/<schema>/<volume>")
+    e.add_argument("--expect", help="the release id the bundle was deployed with; fail if stale")
+    e.add_argument(
+        "--index-name", default="nexus", help="index name in pyproject.toml (default: nexus)"
+    )
+    e.add_argument("--secret-scope", help="Databricks secret scope with keys username and password")
+    e.add_argument(
+        "--ca-file", help="CA bundle for the mirror's TLS (public roots + your internal CA)"
+    )
     a = ap.parse_args(argv)
 
-    if a.cmd in ("id", "build"):
+    if a.cmd in ("id", "build", "ensure"):
         project, arches = pathlib.Path(a.project).resolve(), a.arch or list(DEFAULT_ARCHES)
         if a.cmd == "id":
-            print(release_id(project, a.python, arches, a.max_glibc))
+            rid = release_id(project, a.python, arches, a.max_glibc)
+            if a.write:
+                pathlib.Path(a.write).write_text(RELEASE_FILE.format(name=a.write, rid=rid))
+                log(f"wrote release_id {rid} to {a.write}")
+            elif a.check and committed_id(pathlib.Path(a.check)) != rid:
+                raise SystemExit(
+                    f"FAIL {a.check} is stale: uv.lock gives {rid}. "
+                    f"Run `python3 tools/offline_wheelhouse.py id --write {a.check}` and commit it."
+                )
+            print(rid)
+        elif a.cmd == "ensure":
+            print(
+                ensure(
+                    project,
+                    a.volume,
+                    a.expect,
+                    a.python,
+                    arches,
+                    a.max_glibc,
+                    a.index_name,
+                    a.secret_scope,
+                    a.ca_file,
+                )
+            )
         else:
             print(
                 build(
