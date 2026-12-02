@@ -15,7 +15,9 @@ Each item is labeled:
    `uv.lock` records every wheel's URL and sha256, so this accelerator downloads exactly
    those files (`offline_wheelhouse.py build`).
 2. **Wrong uv credential variables** (Verified). uv has no `UV_HTTP_AUTH_*`. Name the
-   index and use `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD`, or netrc.
+   index and use `UV_INDEX_<NAME>_USERNAME` / `UV_INDEX_<NAME>_PASSWORD` (the name upper-cased,
+   with `-` and `.` turned into `_`), or netrc. The build sends them only to that index's host,
+   and not on a redirect to another host (for example a mirror that redirects to S3).
 3. **`uv export` emits the project itself** (Verified). Without `--no-emit-project` you get
    a `.` line. With hashes on (the default), pip refuses it in hash-checking mode. Without
    hashes, it installs whatever `.` is in the job's working directory.
@@ -59,7 +61,8 @@ Each item is labeled:
     one release per Python minor you run.
 14. **A single platform tag** (for example `manylinux2014_x86_64`) misses packages that
     only publish newer `manylinux_2_28` wheels. Select wheels by the full manylinux range
-    up to the runtime's glibc (`--max-glibc`, default 2.39).
+    up to the glibc of the OLDEST runtime you target (`--max-glibc`, default 2.39). A
+    `manylinux_2_39` wheel won't install on a runtime with glibc 2.35.
 15. **sdist-only packages** need a build backend. At runtime there's no index to fetch one
     from. This accelerator refuses them at build time and names them (Verified with
     `docopt`). If you build them yourself, pin and hash-check the build backend too:
@@ -77,7 +80,7 @@ Each item is labeled:
 
 18. **CI that runs `uv lock`** can rewrite the committed lock and build from something
     that isn't in git. Use `uv lock --check` and fail on drift (Verified by
-    `tests/integration/test_stale_lock.sh`).
+    `testing/integration/test_stale_lock.sh`).
 19. **Unpinned uv.** Lock output depends on the uv version. Pin it
     (`tool.uv.required-version`) and install it hash-checked.
 

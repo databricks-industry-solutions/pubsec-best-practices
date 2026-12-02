@@ -75,3 +75,9 @@ def test_trust_model_consistent_forgery_is_not_detected(release):
     reqs = release / "requirements.txt"
     reqs.write_text(reqs.read_text().replace(old, hashlib.sha256(whl.read_bytes()).hexdigest()))
     assert kit.verify(release)["ok"] is True
+
+
+def test_missing_wheel_for_one_architecture(release):
+    """rpds-py still has its x86_64 wheel, but aarch64 workers would fail to install."""
+    next((release / "wheelhouse").glob("rpds_py-*aarch64*.whl")).unlink()
+    expect_fail(release, "missing wheels for: ['rpds-py']")

@@ -32,7 +32,8 @@ verify   Checks a release is complete and consistent. This catches corruption an
 
 Needs python3 >= 3.11 with pip >= 22.2, uv (the version pinned in pyproject.toml), and,
 for publish, the Databricks CLI. Mirror credentials: UV_INDEX_<NAME>_USERNAME and
-UV_INDEX_<NAME>_PASSWORD, the same variables uv uses. Internal CA: SSL_CERT_FILE.
+UV_INDEX_<NAME>_PASSWORD, the same variables uv uses (sent only to that index's host),
+or netrc. Internal CA: SSL_CERT_FILE.
 """
 
 from __future__ import annotations
@@ -47,6 +48,7 @@ import base64
 import functools
 import hashlib
 import json
+import netrc
 import os
 import pathlib
 import re
@@ -57,12 +59,14 @@ import tomllib
 import urllib.parse
 import urllib.request
 
-BUILDER_VERSION = "4"  # bump when a change here changes the bytes of a release
+BUILDER_VERSION = "5"  # bump when a change here changes the bytes of a release
 DEFAULT_PYTHON = "3.12"  # serverless environments 4 and 5, DBR 16.4 and 17.3 LTS
 DEFAULT_ARCHES = ("x86_64", "aarch64")  # serverless runs on both
-DEFAULT_MAX_GLIBC = "2.39"  # newest glibc among the target runtimes
+DEFAULT_MAX_GLIBC = "2.39"  # OLDEST glibc among the target runtimes (wheels may need <= this)
 HEADER = ["--no-index", "--find-links wheelhouse"]
 REQ_START = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;\\]+)\s*(?:;\s*([^\\]+?))?\s*\\?$")
+# `name @ git+https://...`, `name @ https://...whl` or `name @ file://...`, optional marker
+REQ_DIRECT = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*)\s*@\s*(\S+)(?:\s+;\s*([^\\]+?))?\s*\\?$")
 
 
 def log(msg: str) -> None:
@@ -150,32 +154,100 @@ def release_id(project: pathlib.Path, python: str, arches, max_glibc: str) -> st
 
 
 def parse_export(text: str) -> list[dict]:
-    """Split `uv export` output into one block per requirement."""
-    reqs, cur = [], None
+    """One entry per requirement in `uv export` output. Requirements that don't come from a
+    package index (git, URL, path, editable, workspace members) get "version": None, so the
+    build names them instead of silently leaving them out."""
+    reqs = []
     for line in text.splitlines():
+        if not line.strip() or line.startswith((" ", "#")):
+            continue  # hashes, `# via` comments, blank lines
         if m := REQ_START.match(line):
-            cur = {
-                "name": normalize(m.group(1)),
-                "version": m.group(2),
-                "marker": m.group(3),
-                "lines": [line],
-            }
-            reqs.append(cur)
-        elif cur is not None and line.startswith(" "):
-            cur["lines"].append(line)
-        else:
-            cur = None
+            spec, version, mark = m.group(1), m.group(2), m.group(3)
+        elif m := REQ_DIRECT.match(line):
+            spec, version, mark = f"{m.group(1)} @ {m.group(2)}", None, m.group(3)
+        else:  # `-e ./pkg`, `./pkg`, ...
+            spec, version, mark = line.rstrip(" \\"), None, None
+        name = normalize(m.group(1)) if m else spec
+        reqs.append({"name": name, "spec": spec, "version": version, "marker": mark})
     return reqs
 
 
-def download(url: str, index_name: str) -> bytes:
-    headers = {}
-    user = os.environ.get(f"UV_INDEX_{index_name.upper()}_USERNAME")
-    pw = os.environ.get(f"UV_INDEX_{index_name.upper()}_PASSWORD")
-    if user and pw:
-        headers["Authorization"] = "Basic " + base64.b64encode(f"{user}:{pw}".encode()).decode()
-    with urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=120) as r:
-        return r.read()
+def env_name(index_name: str, key: str) -> str:
+    """uv's variable for an index credential: UV_INDEX_<NAME>_<KEY>, with the name upper-cased
+    and every non-alphanumeric character replaced by `_` ("internal-nexus" -> INTERNAL_NEXUS)."""
+    return f"UV_INDEX_{re.sub(r'[^A-Z0-9]', '_', index_name.upper())}_{key}"
+
+
+def index_url(project: pathlib.Path, index_name: str) -> str | None:
+    """The URL of [[tool.uv.index]] `index_name` in pyproject.toml (or uv.toml)."""
+    for path, keys in ((project / "pyproject.toml", ("tool", "uv")), (project / "uv.toml", ())):
+        if not path.is_file():
+            continue
+        conf = tomllib.loads(path.read_text())
+        for k in keys:
+            conf = conf.get(k, {})
+        for idx in conf.get("index", []):
+            if idx.get("name") == index_name:
+                return idx.get("url")
+    return None
+
+
+def origin(url: str) -> tuple:
+    u = urllib.parse.urlsplit(url)
+    return u.scheme, u.hostname, u.port
+
+
+class SameOriginRedirects(urllib.request.HTTPRedirectHandler):
+    """Credentials are set with add_unredirected_header, so urllib drops them on redirect.
+    Put them back only when the redirect stays on the same scheme, host and port: a mirror
+    that redirects to object storage (Artifactory/Nexus -> S3) must not receive them."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        auth = req.unredirected_hdrs.get("Authorization")
+        if new is not None and auth and origin(newurl) == origin(req.full_url):
+            new.add_unredirected_header("Authorization", auth)
+        return new
+
+
+def credentials(url: str, index: tuple | None) -> tuple[str, str] | None:
+    """(user, password) for `url`: the UV_INDEX_<NAME>_* variables if `url` is on the named
+    index's host, else a netrc entry for its host."""
+    if index:
+        name, base = index
+        user, pw = (
+            os.environ.get(env_name(name, "USERNAME")),
+            os.environ.get(env_name(name, "PASSWORD")),
+        )
+        if user and pw and base and origin(url) == origin(base):
+            return user, pw
+    host = urllib.parse.urlsplit(url).hostname
+    try:
+        entry = netrc.netrc(os.environ.get("NETRC")).authenticators(host) if host else None
+    except (OSError, netrc.NetrcParseError):
+        entry = None
+    return (entry[0], entry[2]) if entry else None
+
+
+def download(url: str, dest: pathlib.Path, algo: str, index: tuple | None = None) -> str:
+    """Stream `url` to `dest` and return its hex digest (wheels can be hundreds of MB)."""
+    req = urllib.request.Request(url)
+    if creds := credentials(url, index):
+        token = base64.b64encode(":".join(creds).encode()).decode()
+        req.add_unredirected_header("Authorization", f"Basic {token}")
+    h, part = hashlib.new(algo), dest.with_name(dest.name + ".part")
+    opener = urllib.request.build_opener(SameOriginRedirects)
+    with opener.open(req, timeout=120) as r, part.open("wb") as f:
+        while chunk := r.read(1 << 20):
+            h.update(chunk)
+            f.write(chunk)
+    part.replace(dest)
+    return h.hexdigest()
+
+
+def digest(path: pathlib.Path, algo: str = "sha256") -> str:
+    with path.open("rb") as f:
+        return hashlib.file_digest(f, algo).hexdigest()
 
 
 def fetch_wheels(
@@ -185,13 +257,19 @@ def fetch_wheels(
     minor: int,
     arches,
     max_glibc: int,
-    index_name: str = "nexus",
+    index: tuple | None = None,
 ) -> dict:
-    """Download the wheels each target needs into out/wheelhouse and write out/requirements.txt."""
-    packages = {normalize(p["name"]): p for p in tomllib.loads(lock.read_text())["package"]}
+    """Download the wheels each target needs into out/wheelhouse and write out/requirements.txt.
+    `index` is (name, url) of the mirror: its UV_INDEX_<NAME>_* credentials go only to that host.
+
+    requirements.txt pins each package with the hashes of exactly the wheels in the wheelhouse,
+    so `verify` can tell a release is missing one architecture's wheel."""
+    packages = {
+        (normalize(p["name"]), p["version"]): p for p in tomllib.loads(lock.read_text())["package"]
+    }  # keyed by version too: a forked lock has one entry per version of a package
     wheelhouse = out / "wheelhouse"
     wheelhouse.mkdir(parents=True, exist_ok=True)
-    problems, kept, files = [], [], 0
+    problems, lines, kept, files = [], [], 0, 0
     for req in parse_export(export):
         needed_on = [
             a
@@ -200,9 +278,15 @@ def fetch_wheels(
         ]
         if not needed_on:
             continue  # for example a macOS-only dependency
-        pkg = packages.get(req["name"])
-        if not pkg or pkg["version"] != req["version"]:
-            problems.append(f"{req['name']}=={req['version']}: not in uv.lock (stale export?)")
+        label = req["spec"] if req["version"] is None else f"{req['spec']}=={req['version']}"
+        if req["version"] is None:
+            problems.append(
+                f"{label}: not from a package index (git, URL, path or workspace dependency)"
+            )
+            continue
+        pkg = packages.get((req["name"], req["version"]))
+        if not pkg:
+            problems.append(f"{label}: not in uv.lock (stale export?)")
             continue
         names = {
             w["url"]: urllib.parse.unquote(w["url"].rsplit("/", 1)[1])
@@ -215,31 +299,39 @@ def fetch_wheels(
         ]
         for a in needed_on:
             if not any(compatible(names[w["url"]], minor, a, max_glibc) for w in wheels):
-                problems.append(
-                    f"{req['name']}=={req['version']}: no wheel for CPython 3.{minor} on linux/{a}"
-                )
+                problems.append(f"{label}: no wheel for CPython 3.{minor} on linux/{a}")
+        if not wheels:
+            continue
+        hashes = []
         for w in wheels:
             dest = wheelhouse / names[w["url"]]
             algo, expected = w["hash"].split(":", 1)
-            if not (dest.exists() and hashlib.new(algo, dest.read_bytes()).hexdigest() == expected):
-                data = download(w["url"], index_name)
-                if hashlib.new(algo, data).hexdigest() != expected:
+            if algo != "sha256":
+                problems.append(f"{label}: uv.lock records a {algo} hash, expected sha256")
+                continue
+            if not (dest.exists() and digest(dest) == expected):
+                if download(w["url"], dest, algo, index) != expected:
+                    dest.unlink()
                     raise SystemExit(
                         f"HASH MISMATCH {dest.name}: the mirror served different bytes than uv.lock records"
                     )
-                dest.write_bytes(data)
+            hashes.append(expected)
             files += 1
-        kept.append(req)
+        head = label + (f" ; {req['marker']}" if req["marker"] else "")
+        lines += [f"{head} \\"] + [
+            f"    --hash=sha256:{h}" + (" \\" if i < len(hashes) - 1 else "")
+            for i, h in enumerate(hashes)
+        ]
+        kept += 1
     if problems:
         raise SystemExit(
             "Cannot build an offline release from binary wheels:\n  "
             + "\n  ".join(problems)
-            + "\nPick a version that ships wheels for these targets, or build the wheel and publish it to your mirror."
+            + "\nPick a version that ships wheels for these targets, or build the wheel and"
+            " publish it to your mirror, then depend on it by version."
         )
-    (out / "requirements.txt").write_text(
-        "\n".join(HEADER + [ln for r in kept for ln in r["lines"]]) + "\n"
-    )
-    return {"packages": len(kept), "wheels": files}
+    (out / "requirements.txt").write_text("\n".join(HEADER + lines) + "\n")
+    return {"packages": kept, "wheels": files}
 
 
 def find_uv() -> str:
@@ -304,8 +396,9 @@ def build(
             return final
         log(f"== release {rid}: CPython {python}, linux/{'+'.join(arches)}, glibc <= 2.{glibc}")
         work = tmp / rid / target
+        index = (index_name, index_url(project, index_name))
         res = fetch_wheels(
-            project / "uv.lock", locked.read_text(), work, minor, arches, glibc, index_name
+            project / "uv.lock", locked.read_text(), work, minor, arches, glibc, index
         )
         log(f"   {res['wheels']} wheels for {res['packages']} packages")
         run(export + ["--frozen", "--format", "cyclonedx1.5", "-o", str(work / "sbom.cdx.json")])
@@ -347,7 +440,8 @@ def build(
 
 
 def parse_requirements(text: str) -> dict:
-    """{name: {"version", "hashes", "marker"}} from a release's requirements.txt."""
+    """{(name, version): {"hashes", "marker"}} from a release's requirements.txt. Keyed by
+    version too: a forked lock can pin two versions of a package under different markers."""
     reqs, cur = {}, None
     for raw in text.splitlines():
         line = raw.strip().rstrip("\\").strip()
@@ -355,8 +449,7 @@ def parse_requirements(text: str) -> dict:
             continue
         if m := re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)==([^\s;]+)\s*(?:;\s*(.+))?$", line):
             cur = reqs.setdefault(
-                normalize(m.group(1)),
-                {"version": m.group(2), "hashes": set(), "marker": m.group(3)},
+                (normalize(m.group(1)), m.group(2)), {"hashes": set(), "marker": m.group(3)}
             )
         if cur is not None:
             cur["hashes"].update(re.findall(r"--hash=sha256:([0-9a-f]{64})", line))
@@ -380,16 +473,19 @@ def verify(release_dir) -> dict:
     )
     if extra:
         raise SystemExit(f"FAIL unexpected files: {extra}")
-    reqs, covered = parse_requirements(text), set()
+    reqs, found = parse_requirements(text), set()
     for whl in sorted((d / "wheelhouse").glob("*.whl")):
         name, version = whl.name.split("-")[:2]
-        req = reqs.get(normalize(name))
-        if req is None or req["version"] != version:
+        req = reqs.get((normalize(name), version))
+        if req is None:
             raise SystemExit(f"FAIL unpinned wheel: wheelhouse/{whl.name}")
-        if hashlib.sha256(whl.read_bytes()).hexdigest() not in req["hashes"]:
+        h = digest(whl)
+        if h not in req["hashes"]:
             raise SystemExit(f"FAIL hash: wheelhouse/{whl.name} is not one of the pinned hashes")
-        covered.add(normalize(name))
-    missing = sorted(set(reqs) - covered)
+        found.add(h)
+    # The build pins exactly the wheels it downloaded, so every pinned hash needs its file:
+    # a release that lost one architecture's wheel fails here, not at install time.
+    missing = sorted({n for (n, _), r in reqs.items() if not r["hashes"] or r["hashes"] - found})
     if missing:
         raise SystemExit(f"FAIL missing wheels for: {missing}")
     return {
@@ -414,18 +510,29 @@ def databricks(*args: str, check: bool = True) -> subprocess.CompletedProcess:
 
 def publish_local(src: pathlib.Path, dest: pathlib.Path) -> str:
     """Publish by plain file copies, for when /Volumes is mounted (on Databricks).
-    Safe if two runs publish the same release at once: builds are reproducible, so both
-    write identical files, and requirements.txt is always written last."""
-    if (dest / "requirements.txt").is_file():
+
+    Two runs may publish the same release at once. Builds are reproducible, so both have
+    identical files. Each file is copied to a per-run staging directory next to the release
+    and renamed into place, so a file is never truncated in place, and a run stops copying
+    as soon as it sees the other run's requirements.txt (which is always written last)."""
+    done = dest / "requirements.txt"
+    if done.is_file():
         log(f"already published, never overwritten: {dest}")
     else:
         log(f"copying -> {dest}")
         (dest / "wheelhouse").mkdir(parents=True, exist_ok=True)
-        for f in [*sorted((src / "wheelhouse").glob("*.whl")), src / "sbom.cdx.json"]:
-            target = dest / f.relative_to(src)
-            if f.is_file() and not (target.is_file() and target.read_bytes() == f.read_bytes()):
-                shutil.copyfile(f, target)
-        shutil.copyfile(src / "requirements.txt", dest / "requirements.txt")  # last
+        staging = pathlib.Path(tempfile.mkdtemp(prefix=f".{dest.name}-staging-", dir=dest.parent))
+        try:
+            files = [*sorted((src / "wheelhouse").glob("*.whl")), src / "sbom.cdx.json"]
+            for f in [*files, src / "requirements.txt"]:  # requirements.txt last
+                if done.is_file():
+                    break  # another run finished this release
+                target = dest / f.relative_to(src)
+                if f.is_file() and not (target.is_file() and digest(target) == digest(f)):
+                    shutil.copyfile(f, staging / f.name)
+                    os.replace(staging / f.name, target)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
     verify(dest)
     log("checked the published copy")
     return str(dest)
@@ -503,8 +610,7 @@ def ensure(
 
         for key in ("username", "password"):
             os.environ.setdefault(
-                f"UV_INDEX_{index_name.upper()}_{key.upper()}",
-                dbutils.secrets.get(secret_scope, key),
+                env_name(index_name, key.upper()), dbutils.secrets.get(secret_scope, key)
             )
     dest = pathlib.Path(volume) / "releases" / rid / f"py3{python.split('.')[1]}"
     if (dest / "requirements.txt").is_file():
@@ -543,7 +649,8 @@ def main(argv=None) -> None:
     targets.add_argument(
         "--max-glibc",
         default=DEFAULT_MAX_GLIBC,
-        help=f"newest glibc among runtimes (default: {DEFAULT_MAX_GLIBC})",
+        help=f"oldest glibc among the target runtimes; wheels needing a newer one are"
+        f" rejected (default: {DEFAULT_MAX_GLIBC})",
     )
     i = sub.add_parser("id", parents=[targets], help="print the release id for the current lock")
     group = i.add_mutually_exclusive_group()

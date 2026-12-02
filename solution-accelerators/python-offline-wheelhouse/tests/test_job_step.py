@@ -52,3 +52,33 @@ def test_published_release_is_never_overwritten(release, tmp_path):
     (release / "requirements.txt").write_text(before + "# changed\n")
     kit.publish(release, str(volume))  # reports "already published"
     assert open(dest).read() == before  # the published copy is untouched
+
+
+def test_publish_leaves_no_staging_files_and_skips_identical_files(release, tmp_path):
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    dest = kit.pathlib.Path(kit.publish(release, str(volume)))
+    whl = next((dest / "wheelhouse").glob("attrs-*.whl"))
+    before = whl.stat().st_ino
+    (dest / "requirements.txt").unlink()  # an interrupted earlier publish
+    kit.publish(release, str(volume))
+    assert whl.stat().st_ino == before  # a correct file is not rewritten
+    assert sorted(p.name for p in dest.parent.iterdir()) == ["py312"]  # staging cleaned up
+
+
+def test_publish_stops_when_another_run_finishes_first(release, tmp_path, monkeypatch):
+    volume = tmp_path / "volume"
+    volume.mkdir()
+    dest = volume / "releases" / "0123456789abcdef" / "py312"
+    copied, real = [], kit.shutil.copyfile
+
+    def copy_then_other_run_finishes(src, dst):
+        copied.append(src)
+        real(src, dst)
+        if len(copied) == 1:  # the other run publishes the whole release now
+            kit.shutil.copytree(release, dest, dirs_exist_ok=True, copy_function=real)
+
+    monkeypatch.setattr(kit.shutil, "copyfile", copy_then_other_run_finishes)
+    kit.publish(release, str(volume))
+    assert len(copied) == 1  # stopped instead of rewriting files under a finished release
+    assert kit.verify(dest)["ok"] is True

@@ -8,9 +8,13 @@ cd "$(dirname "$0")/../.."
 PROJECT_DIR=$(realpath "${PROJECT_DIR:-example-project}")
 T=$(mktemp -d); trap 'rm -rf "$T"' EXIT
 mkdir -p "$T/proj"; cp "$PROJECT_DIR"/{pyproject.toml,uv.lock} "$T/proj/"
-sed -i 's|^dependencies = \[|&\n    "six==1.16.0",|' "$T/proj/pyproject.toml"
+python3 - "$T/proj/pyproject.toml" <<'PY'  # portable: BSD and GNU sed -i differ
+import pathlib, sys
+p = pathlib.Path(sys.argv[1])
+p.write_text(p.read_text().replace("dependencies = [", 'dependencies = [\n    "six==1.16.0",', 1))
+PY
 # Run the build the way CI would: on a host that can reach Nexus (locally, via run.sh).
-mkdir -p tests/.tmp && W=$(mktemp -d -p tests/.tmp) && cp -r "$T/proj" "$W/proj"
+mkdir -p tests/.tmp && W=$(mktemp -d tests/.tmp/stale.XXXXXX) && cp -r "$T/proj" "$W/proj"
 out=$(${BUILD_HOST-bash testing/local-nexus/run.sh} python3 offline_wheelhouse.py build --project "$W/proj" --out "$W/out" 2>&1); rc=$?
 built=$(ls -A "$W/out" 2>/dev/null); rm -rf "$W"
 if [[ $rc -ne 0 ]] && grep -q "needs to be updated" <<<"$out" && [[ -z $built ]]; then

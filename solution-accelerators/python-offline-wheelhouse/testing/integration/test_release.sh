@@ -17,7 +17,7 @@ pass=0 fail=0; ok(){ echo "PASS  $1"; pass=$((pass+1)); }; bad(){ echo "FAIL  $1
 EXTRA=()
 run(){ local net=$1 dir=$2; shift 2
   docker run --rm --network "$net" -v "${dir}:${R}:ro" -v "${PROJ}:/project:ro" -v "${CA}:/ca.pem:ro" -v "$PWD/offline_wheelhouse.py:/kit/offline_wheelhouse.py:ro" \
-    -v "$(command -v uv):/usr/local/bin/uv:ro" -w / -e HOME=/tmp --user "$(id -u):$(id -g)" "${EXTRA[@]}" \
+    -v "$(command -v uv):/usr/local/bin/uv:ro" -w / -e HOME=/tmp --user "$(id -u):$(id -g)" ${EXTRA[@]+"${EXTRA[@]}"} \
     python:3.12-slim-bookworm bash -c "$*"; }
 NETRC="printf 'machine $NX_HOST login $NX_USER password %s\\n' \"\$CI_PASS\" > /tmp/.netrc; chmod 600 /tmp/.netrc;"
 

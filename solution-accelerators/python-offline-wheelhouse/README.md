@@ -171,6 +171,7 @@ environments = ["sys_platform == 'linux'"]   # add "sys_platform == 'darwin'" if
 
 [[tool.uv.index]]
 name = "nexus"                               # credentials: UV_INDEX_NEXUS_USERNAME / _PASSWORD
+                                             # ("internal-nexus" -> UV_INDEX_INTERNAL_NEXUS_...)
 url = "https://nexus.example.internal/repository/pypi-proxy/simple/"
 default = true                               # replaces PyPI; don't add other indexes
 ```
@@ -252,7 +253,9 @@ its packages when it starts, so the release is there by then.
 
 `--expect` makes the task fail in seconds if `release.yml` wasn't updated after `uv lock`.
 When the release already exists, the task doesn't contact Nexus at all. Two runs that start at
-once both build the same release; that's safe (tested), because builds are reproducible.
+once both build the same release. That's safe: builds are reproducible, each file is staged
+and renamed into place rather than overwritten, and a run stops copying once the other has
+written `requirements.txt`.
 
 *GitHub:* the workflow you copied builds on every pull request (and checks `release.yml`). On
 merge to `main` it builds, publishes (a no-op if the release exists), and deploys your bundle.
@@ -363,10 +366,12 @@ python3 offline_wheelhouse.py ensure  --volume /Volumes/<catalog>/<schema>/<volu
 2. For each package a Linux target needs (environment markers are evaluated per architecture,
    so macOS-only dependencies drop out), picks the compatible wheels listed in `uv.lock`
    (wheel tags from the standard `packaging` library), downloads them and checks each sha256.
-3. Writes `requirements.txt`: `--no-index`, `--find-links wheelhouse`, then the exported pins
-   and hashes. Writes a CycloneDX SBOM with `uv export`.
+3. Writes `requirements.txt`: `--no-index`, `--find-links wheelhouse`, then each exported pin
+   with the hashes of exactly the wheels in the wheelhouse. A git, URL, path or workspace
+   dependency fails the build, named: publish it to your mirror as a wheel and pin it by version. Writes a CycloneDX SBOM with `uv export`.
 4. Proves the set installs offline on each architecture with `pip install --dry-run`.
-5. Runs `verify`: every wheel pinned, every pin has a wheel, nothing extra.
+5. Runs `verify`: every wheel pinned, every pinned wheel present (so each architecture is
+   covered), nothing extra.
 
 `publish` writes to `releases/<release_id>/py312/` (plain file copies on Databricks, the
 Databricks CLI elsewhere), never overwrites, writes `requirements.txt` last, and runs `verify`

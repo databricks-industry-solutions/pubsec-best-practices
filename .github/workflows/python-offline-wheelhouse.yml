@@ -1,0 +1,36 @@
+name: python-offline-wheelhouse
+
+# Lives directly in .github/workflows/: GitHub ignores workflow files in subdirectories,
+# and reusable workflows must be there too, so the test job is inlined here.
+on:
+  push:
+    branches:
+      - main
+      - 'python-offline-wheelhouse/**'
+    paths:
+      - 'solution-accelerators/python-offline-wheelhouse/**'
+      - '.github/workflows/python-offline-wheelhouse.yml'
+  pull_request:
+    paths:
+      - 'solution-accelerators/python-offline-wheelhouse/**'
+      - '.github/workflows/python-offline-wheelhouse.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  # Unit tests only: they build and attack real releases with no Docker, Nexus, or
+  # workspace. The end-to-end build needs a self-hosted runner that can reach a private
+  # mirror; see solution-accelerators/python-offline-wheelhouse/ci/offline-wheelhouse.yml.
+  test:
+    runs-on: ubuntu-24.04                 # python3 3.12, matching requires-python
+    defaults:
+      run:
+        working-directory: solution-accelerators/python-offline-wheelhouse
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - name: Run unit tests
+        run: |
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install -q --disable-pip-version-check "pytest>=8.0" "packaging>=23.0"
+          "$RUNNER_TEMP/venv/bin/python" -m pytest -v
