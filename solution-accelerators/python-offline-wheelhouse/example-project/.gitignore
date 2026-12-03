@@ -1,0 +1,2 @@
+# The repo root ignores uv.lock; this one is the source of truth and must be committed.
+!uv.lock

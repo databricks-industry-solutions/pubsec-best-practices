@@ -1,0 +1,9 @@
+# Never commit credentials, keys, or build output.
+keys/
+*.key.pem
+.env.local
+testing/local-nexus/.env.local
+testing/local-nexus/ca/
+out/
+build/
+tests/.tmp/

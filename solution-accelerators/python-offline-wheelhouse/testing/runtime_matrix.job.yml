@@ -1,0 +1,64 @@
+# Install the SAME release on every compute type and check it. requirements.txt
+# carries --no-index and --find-links itself, so no task can reach a package index.
+resources:
+  jobs:
+    runtime_matrix:
+      name: offline-wheelhouse-runtime-matrix
+      max_concurrent_runs: 3
+      environments:
+        - environment_key: serverless_v4
+          spec:
+            environment_version: "4"
+            dependencies: ["-r ${var.release_dir}/requirements.txt"]
+        - environment_key: serverless_v5
+          spec:
+            environment_version: "5"
+            dependencies: ["-r ${var.release_dir}/requirements.txt"]
+      job_clusters:
+        - job_cluster_key: classic
+          new_cluster:
+            spark_version: ${var.classic_spark_version}
+            node_type_id: ${var.classic_node_type}
+            num_workers: 0
+            data_security_mode: SINGLE_USER
+            single_user_name: ${workspace.current_user.userName}
+            spark_conf:
+              spark.databricks.cluster.profile: singleNode
+              spark.master: "local[*]"
+            custom_tags: {ResourceClass: SingleNode}
+      tasks:
+        - task_key: serverless_v4_env_requirements
+          environment_key: serverless_v4
+          spark_python_task:
+            python_file: ./checks/verify_env.py
+            parameters: [--release-dir, "${var.release_dir}", --kit, "${workspace.file_path}/offline_wheelhouse.py",
+                         --smoke-test, "${workspace.file_path}/${var.project_dir}/import_smoke.py", --label, serverless-v4-env-spec]
+        - task_key: serverless_v5_env_requirements
+          environment_key: serverless_v5
+          spark_python_task:
+            python_file: ./checks/verify_env.py
+            parameters: [--release-dir, "${var.release_dir}", --kit, "${workspace.file_path}/offline_wheelhouse.py",
+                         --smoke-test, "${workspace.file_path}/${var.project_dir}/import_smoke.py", --label, serverless-v5-env-spec]
+        - task_key: serverless_notebook_pip
+          notebook_task:
+            notebook_path: ./pip_install_and_verify.py
+            base_parameters:
+              release_dir: ${var.release_dir}
+              checks_dir: ${workspace.file_path}/testing/checks
+              kit: ${workspace.file_path}/offline_wheelhouse.py
+              smoke_test: ${workspace.file_path}/${var.project_dir}/import_smoke.py
+        - task_key: classic_requirements_library
+          job_cluster_key: classic
+          libraries:
+            - requirements: ${var.release_dir}/requirements.txt
+          spark_python_task:
+            python_file: ./checks/verify_env.py
+            parameters: [--release-dir, "${var.release_dir}", --kit, "${workspace.file_path}/offline_wheelhouse.py",
+                         --smoke-test, "${workspace.file_path}/${var.project_dir}/import_smoke.py", --label, classic-requirements-lib]
+        # Diagnostic: can classic compute read the release on /Volumes at all?
+        # Run it alone with `--only debug_classic_volume`.
+        - task_key: debug_classic_volume
+          job_cluster_key: classic
+          spark_python_task:
+            python_file: ./checks/debug_classic_volume.py
+            parameters: ["${var.release_dir}"]

@@ -1,0 +1,37 @@
+# TEST BUNDLE for this accelerator (adopters don't need it): one job that installs
+# a release on every compute type and checks it. See README, "Testing this accelerator".
+#
+# Workspace and auth come from the Databricks CLI environment
+# (DATABRICKS_CONFIG_PROFILE, or DATABRICKS_HOST + OAuth).
+bundle:
+  name: python_offline_wheelhouse
+
+include:
+  - testing/runtime_matrix.job.yml
+
+variables:
+  catalog: {description: "Catalog holding the packages Volume (use one with its own storage location)"}
+  schema: {description: "Schema holding the packages Volume"}
+  volume: {default: packages}
+  release_id: {description: "Printed by `python3 offline_wheelhouse.py id`"}
+  target_name: {default: py312}
+  project_dir: {default: example-project, description: "Project whose import_smoke.py runs after install"}
+  classic_spark_version: {default: 16.4.x-scala2.12}
+  classic_node_type: {default: m6id.large}
+  release_dir:
+    default: /Volumes/${var.catalog}/${var.schema}/${var.volume}/releases/${var.release_id}/${var.target_name}
+
+targets:
+  dev:
+    mode: development
+    default: true
+
+# Never sync credentials, build output, or local-only tooling.
+sync:
+  exclude:
+    - .env*
+    - out/**
+    - ci/**
+    - tests/**
+    - testing/local-nexus/**
+    - testing/integration/**
